@@ -1,0 +1,1133 @@
+#!/usr/bin/env python3
+"""OpsDeck: toolkit operasional ringan untuk Termux / Linux (hanya library bawaan Python).
+
+Perintah:
+  status             kesehatan perangkat: perangkat, uptime, CPU load, memori, disk, baterai, IP
+  net                latensi DNS / TCP / TLS ke Telegram, Gemini, Groq
+  bot                kesehatan bot Luna: proses, tmux, log, .env, database, fitur terpasang
+  backup             cadangan memori.db (SQLite backup API) + verifikasi + rotasi
+  stb HOST           cek STB lewat SSH (uptime, disk, RAM, suhu, service, selisih jam)
+  report             laporan kesehatan lengkap dalam Markdown
+  watch              dasbor yang menyegarkan diri (Ctrl+C untuk keluar)
+  menu (bawaan)      menu interaktif: kontrol bot, fitur, pengaturan, update, cadangan (saat dijalankan tanpa argumen)
+  all                status + net + bot
+  install            pasang perintah 'opsdeck' agar bisa dipanggil dari mana saja
+  update             cek / tarik pembaruan dari GitHub (git pull --ff-only)
+  scan               pindai rahasia & berkas pribadi sebelum upload ke GitHub (--hook: pasang pre-commit)
+
+Opsi umum: --dir FOLDER_BOT   --json   --color / --no-color
+Kode keluar: 0 semua baik, 1 ada peringatan, 2 ada yang gagal (cocok untuk cron/skrip).
+Tidak ada rahasia yang dicetak: nilai kunci/token tidak ditampilkan, dan log disamarkan.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import fnmatch
+import getpass
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+VERSION = "1.1"
+COLOR = False
+LEVEL_RANK = {"ok": 0, "info": 0, "warn": 1, "fail": 2}
+SECRET_RE = re.compile(r"\d{8,}:[A-Za-z0-9_-]{30,}|gsk_[A-Za-z0-9]{20,}|AQ\.[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}")
+
+
+# ----------------------------------------------------------------- tampilan
+def paint(code: str, text) -> str:
+    return f"\033[{code}m{text}\033[0m" if COLOR else str(text)
+
+
+BADGE = {"ok": ("32", " OK "), "info": ("36", "INFO"), "warn": ("33", "WARN"), "fail": ("31", "FAIL")}
+
+
+def badge(level: str) -> str:
+    code, label = BADGE[level]
+    return "[" + paint("1;" + code, label) + "]"
+
+
+def bar(pct: float, width: int = 16) -> str:
+    pct = max(0.0, min(100.0, pct))
+    n = round(width * pct / 100)
+    col = "32" if pct < 70 else "33" if pct < 90 else "31"
+    return paint(col, "█" * n) + paint("2", "░" * (width - n)) + f" {pct:3.0f}%"
+
+
+@dataclass
+class Check:
+    group: str
+    name: str
+    level: str
+    detail: str
+    pct: float | None = None
+
+
+def human_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
+
+
+def human_age(sec: float) -> str:
+    sec = int(max(0, sec))
+    if sec < 90:
+        return f"{sec} detik"
+    if sec < 5400:
+        return f"{sec // 60} menit"
+    if sec < 172800:
+        return f"{sec // 3600} jam {sec % 3600 // 60} menit"
+    return f"{sec // 86400} hari {sec % 86400 // 3600} jam"
+
+
+def redact(s: str) -> str:
+    return SECRET_RE.sub("<disamarkan>", s)
+
+
+def run(cmd: list[str], timeout: float = 6) -> str | None:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def level_by_pct(pct: float, warn: float, fail: float) -> str:
+    return "fail" if pct >= fail else "warn" if pct >= warn else "ok"
+
+
+# ----------------------------------------------------------------- pemeriksaan: sistem
+def read_meminfo() -> dict | None:
+    d = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, _, v = line.partition(":")
+            d[k] = int(v.split()[0]) * 1024
+        return d
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def battery():
+    out = run(["termux-battery-status"], 5)
+    if out:
+        try:
+            j = json.loads(out)
+            return int(j["percentage"]), str(j.get("status", "")).lower()
+        except (ValueError, KeyError, TypeError):
+            pass
+    base = Path("/sys/class/power_supply/battery")
+    try:
+        return int((base / "capacity").read_text()), (base / "status").read_text().strip().lower()
+    except (OSError, ValueError):
+        return None
+
+
+def local_ip() -> str | None:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return None
+
+
+def check_system() -> list[Check]:
+    g, out = "Sistem", []
+    model, rel = run(["getprop", "ro.product.model"]), run(["getprop", "ro.build.version.release"])
+    dev = f"{model} (Android {rel})" if model and rel else platform.platform()
+    out.append(Check(g, "Perangkat", "info", f"{dev} | {platform.machine()}"))
+    out.append(Check(g, "Python", "info", f"{platform.python_version()} | kernel {platform.release()}"))
+    try:
+        up = float(Path("/proc/uptime").read_text().split()[0])
+        out.append(Check(g, "Uptime", "info", human_age(up)))
+    except (OSError, ValueError, IndexError):
+        out.append(Check(g, "Uptime", "info", run(["uptime", "-p"]) or "tidak tersedia"))
+    try:
+        l1, l5, l15 = os.getloadavg()
+        cores = os.cpu_count() or 1
+        lvl = "warn" if l1 > cores * 1.5 else "ok"
+        out.append(Check(g, "CPU load", lvl, f"{l1:.2f} {l5:.2f} {l15:.2f} (1/5/15 mnt, {cores} inti)", min(100.0, l1 / cores * 100)))
+    except (OSError, AttributeError):
+        out.append(Check(g, "CPU load", "info", "dibatasi Android (tidak bisa dibaca)"))
+    mem = read_meminfo()
+    if mem and "MemTotal" in mem:
+        avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+        pct = (mem["MemTotal"] - avail) / mem["MemTotal"] * 100
+        out.append(Check(g, "Memori", level_by_pct(pct, 85, 95), f"{human_bytes(mem['MemTotal'] - avail)} / {human_bytes(mem['MemTotal'])}", pct))
+    else:
+        out.append(Check(g, "Memori", "info", "tidak bisa dibaca"))
+    du = shutil.disk_usage(str(Path.home()))
+    pct = du.used / du.total * 100
+    out.append(Check(g, "Disk (home)", level_by_pct(pct, 85, 95), f"{human_bytes(du.used)} / {human_bytes(du.total)}, sisa {human_bytes(du.free)}", pct))
+    bat = battery()
+    if bat:
+        p, st = bat
+        charging = "charg" in st or st == "full"
+        lvl = "fail" if p < 15 and not charging else "warn" if p < 30 and not charging else "ok"
+        out.append(Check(g, "Baterai", lvl, f"{p}% ({st or 'status tidak diketahui'})", float(p)))
+    else:
+        out.append(Check(g, "Baterai", "info", "tidak tersedia"))
+    ip = local_ip()
+    out.append(Check(g, "Jaringan", "ok" if ip else "fail", f"IP lokal {ip}" if ip else "tidak ada koneksi jaringan"))
+    return out
+
+
+# ----------------------------------------------------------------- pemeriksaan: jaringan
+TARGETS = [("Telegram API", "api.telegram.org"), ("Gemini API", "generativelanguage.googleapis.com"),
+           ("Groq API", "api.groq.com"), ("Google DNS (DoH)", "dns.google")]
+
+
+def probe(host: str, port: int = 443, timeout: float = 6.0) -> tuple[float, float, float]:
+    t0 = time.perf_counter()
+    ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
+    t1 = time.perf_counter()
+    sock = socket.create_connection((ip, port), timeout=timeout)
+    t2 = time.perf_counter()
+    tls = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+    t3 = time.perf_counter()
+    tls.close()
+    return (t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000
+
+
+def check_net() -> list[Check]:
+    g = "Jaringan"
+
+    def one(target):
+        name, host = target
+        try:
+            d, c, t = probe(host)
+            total = d + c + t
+            lvl = "ok" if total < 1200 else "warn"
+            return Check(g, name, lvl, f"{total:.0f} ms total (DNS {d:.0f} | TCP {c:.0f} | TLS {t:.0f})")
+        except (OSError, ssl.SSLError) as e:
+            return Check(g, name, "fail", f"{type(e).__name__}: {str(e)[:60]}")
+
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        return list(ex.map(one, TARGETS))
+
+
+# ----------------------------------------------------------------- pemeriksaan: bot Luna
+FEATURES = [("nyariin_tick", "Nyariin / kangen"), ("sapaan_tick", "Sapaan pagi-siang-malam"), ("check_reminders", "Pengingat"),
+            ("on_voice", "Voice note"), ("balas_tertinggal", "Balas pesan terlewat"), ("shorten", "Balasan singkat"),
+            ("proactive_tick", "Sapa duluan")]
+SAFE_KEYS = ["PROVIDER", "MODEL", "NAMA_AI", "PANGGILAN", "IMAGE_PROVIDER", "STT_PROVIDER", "TTS_PROVIDER", "VOICE_REPLY",
+             "PROACTIVE", "NYARIIN", "SAPA_AKTIF", "DEBOUNCE", "TEMPERATURE"]
+
+
+CFG_PATH = Path.home() / ".opsdeck.json"
+
+
+def cfg_load() -> dict:
+    try:
+        return json.loads(CFG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def cfg_save(d: dict) -> None:
+    CFG_PATH.write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        CFG_PATH.chmod(0o600)
+    except OSError:
+        pass
+
+
+def find_bot_dir(arg: str | None = None) -> Path | None:
+    cands = [arg] if arg else [os.environ.get("LUNA_DIR"), cfg_load().get("dir"), "~/luna", "~/ai", "~/storage/downloads/ai", "."]
+    for c in cands:
+        if c and (Path(c).expanduser() / "bot.py").exists():
+            return Path(c).expanduser().resolve()
+    return None
+
+
+def parse_env(path: Path) -> dict:
+    d = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k, _, v = s.partition("=")
+            d[k.strip()] = v.strip().strip("'\"")
+    return d
+
+
+def bot_processes() -> list[int]:
+    pids = []
+    for entry in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if entry.isdigit() and int(entry) != os.getpid():
+            try:
+                args = Path(f"/proc/{entry}/cmdline").read_bytes().decode(errors="replace").split("\0")
+            except OSError:
+                continue
+            # cocok hanya untuk: python ... bot.py (bukan shell yang kebetulan menyebut bot.py)
+            if args and Path(args[0]).name.startswith("python") and any(Path(a).name == "bot.py" for a in args[1:4]):
+                pids.append(int(entry))
+    return pids
+
+
+def check_bot(dirpath: Path | None) -> list[Check]:
+    g, out = "Bot Luna", []
+    if not dirpath:
+        return [Check(g, "Folder", "warn", "bot.py tidak ditemukan. Pakai --dir FOLDER atau set LUNA_DIR")]
+    out.append(Check(g, "Folder", "info", str(dirpath)))
+    # proses & tmux
+    pids = bot_processes()
+    out.append(Check(g, "Proses bot", "ok" if len(pids) == 1 else "fail" if not pids else "warn",
+                     f"berjalan (PID {pids[0]})" if len(pids) == 1 else "tidak ada proses bot.py" if not pids
+                     else f"{len(pids)} proses bot.py sekaligus (risiko error conflict Telegram)"))
+    if shutil.which("tmux"):
+        r = subprocess.run(["tmux", "has-session", "-t", "luna"], capture_output=True)
+        out.append(Check(g, "Sesi tmux", "ok" if r.returncode == 0 else "warn", "sesi 'luna' aktif" if r.returncode == 0 else "sesi 'luna' tidak ada"))
+    else:
+        out.append(Check(g, "Sesi tmux", "info", "tmux tidak terpasang"))
+    # fitur terpasang
+    try:
+        src = (dirpath / "bot.py").read_text(encoding="utf-8", errors="replace")
+        have = [label for fn, label in FEATURES if re.search(rf"def {fn}\b", src)]
+        miss = [label for fn, label in FEATURES if not re.search(rf"def {fn}\b", src)]
+        out.append(Check(g, "Fitur terpasang", "ok" if not miss else "info", f"{len(have)}/{len(FEATURES)}: " + ", ".join(have)))
+        if miss:
+            out.append(Check(g, "Fitur belum ada", "info", ", ".join(miss)))
+    except OSError as e:
+        out.append(Check(g, "Fitur terpasang", "warn", f"bot.py tidak terbaca: {e}"))
+    # .env
+    envp = dirpath / ".env"
+    if envp.exists():
+        env = parse_env(envp)
+        miss = [k for k in ("TELEGRAM_TOKEN", "OWNER_ID") if not env.get(k)]
+        has_key = bool(env.get("API_KEY") or env.get("ANTHROPIC_API_KEY") or "localhost" in env.get("BASE_URL", ""))
+        problems = []
+        if miss:
+            problems.append("kosong: " + ", ".join(miss))
+        if not has_key:
+            problems.append("API_KEY belum diisi")
+        if env.get("TELEGRAM_TOKEN") and not re.fullmatch(r"\d{6,}:[A-Za-z0-9_-]{30,}", env["TELEGRAM_TOKEN"]):
+            problems.append("format TELEGRAM_TOKEN tidak lazim (spasi/kutip?)")
+        if env.get("OWNER_ID") and not env["OWNER_ID"].isdigit():
+            problems.append("OWNER_ID harus angka")
+        try:
+            if float(env.get("TEMPERATURE", "0.9")) > 1.3:
+                problems.append("TEMPERATURE tinggi (>1.3), jawaban bisa ngawur")
+        except ValueError:
+            problems.append("TEMPERATURE bukan angka")
+        out.append(Check(g, "Konfigurasi .env", "warn" if problems else "ok", "; ".join(problems) or f"{len(env)} pengaturan, kunci terisi (nilai tidak ditampilkan)"))
+        shown = ", ".join(f"{k}={env[k]}" for k in SAFE_KEYS if k in env)
+        if shown:
+            out.append(Check(g, "Pengaturan", "info", shown))
+        try:
+            mode = envp.stat().st_mode & 0o077
+            if mode and not str(dirpath).startswith(("/storage", "/sdcard")) and "/storage/" not in str(dirpath):
+                out.append(Check(g, "Izin .env", "warn", "terbaca grup/lainnya; jalankan: chmod 600 .env"))
+        except OSError:
+            pass
+    else:
+        out.append(Check(g, "Konfigurasi .env", "fail", ".env tidak ditemukan"))
+    # log
+    logp = dirpath / "luna.log"
+    if logp.exists():
+        size = logp.stat().st_size
+        age = time.time() - logp.stat().st_mtime
+        out.append(Check(g, "Aktivitas log", "ok" if age < 180 else "warn" if age < 900 else "fail",
+                         f"entri terakhir {human_age(age)} lalu" + ("" if age < 180 else " (bot mungkin berhenti/macet)")))
+        with logp.open("rb") as f:
+            f.seek(max(0, size - 200_000))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()[-400:]
+        errs = [ln for ln in lines if "ERROR" in ln or "Traceback" in ln]
+        warns = [ln for ln in lines if "WARNING" in ln]
+        conflict = any("Conflict" in ln for ln in lines[-100:])
+        out.append(Check(g, "Galat di log", "fail" if conflict else "warn" if errs else "ok",
+                         ("CONFLICT: token dipakai dua program sekaligus. " if conflict else "") +
+                         f"{len(errs)} ERROR, {len(warns)} WARNING di ±400 baris terakhir" + (f" | terakhir: {redact(errs[-1].strip())[:90]}" if errs else "")))
+        out.append(Check(g, "Ukuran log", "warn" if size > 5_000_000 else "info", human_bytes(size) + (" (besar, kecilkan: tail -n 1000 luna.log > x && mv x luna.log)" if size > 5_000_000 else "")))
+    else:
+        out.append(Check(g, "Aktivitas log", "info", "luna.log belum ada"))
+    out += check_db(dirpath / "memori.db")
+    return out
+
+
+def check_db(path: Path) -> list[Check]:
+    g = "Memori (DB)"
+    if not path.exists():
+        return [Check(g, "memori.db", "warn", "tidak ditemukan")]
+    out = [Check(g, "Berkas", "info", f"{human_bytes(path.stat().st_size)}")]
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        q = lambda sql: con.execute(sql).fetchone()
+        qc = q("PRAGMA quick_check")[0]
+        out.append(Check(g, "Integritas", "ok" if qc == "ok" else "fail", qc))
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "messages" in tables:
+            n = q("SELECT COUNT(*) FROM messages")[0]
+            last = q("SELECT ts, role FROM messages ORDER BY id DESC LIMIT 1")
+            detail = f"{n} pesan"
+            if last:
+                age = (dt.datetime.now().astimezone() - dt.datetime.fromisoformat(last[0])).total_seconds()
+                detail += f" | terakhir dari {'Luna' if last[1] == 'assistant' else 'kamu'}, {human_age(age)} lalu"
+                if last[1] == "user" and age > 600:
+                    out.append(Check(g, "Pesan menggantung", "warn", f"pesan terakhir dari kamu belum dibalas ({human_age(age)})"))
+            out.append(Check(g, "Riwayat chat", "info", detail))
+        if "facts" in tables:
+            out.append(Check(g, "Catatan fakta", "info", f"{q('SELECT COUNT(*) FROM facts')[0]} catatan"))
+        if "reminders" in tables:
+            out.append(Check(g, "Pengingat aktif", "info", f"{q('SELECT COUNT(*) FROM reminders WHERE sent=0')[0]} menunggu"))
+        if "meta" in tables:
+            meta = dict(con.execute("SELECT k, v FROM meta"))
+            flags = [f"{k}={meta[k]}" for k in ("muted", "awaiting", "nyariin_n", "pro_count") if k in meta]
+            if flags:
+                out.append(Check(g, "Status internal", "info", ", ".join(flags)))
+        con.close()
+    except sqlite3.Error as e:
+        out.append(Check(g, "Akses DB", "warn", f"{type(e).__name__}: {e}"))
+    return out
+
+
+# ----------------------------------------------------------------- cadangan
+def do_backup(dirpath: Path | None, keep: int) -> list[Check]:
+    g = "Cadangan"
+    if not dirpath or not (dirpath / "memori.db").exists():
+        return [Check(g, "memori.db", "fail", "tidak ditemukan (pakai --dir)")]
+    dest_dir = dirpath / "backups"
+    dest_dir.mkdir(exist_ok=True)
+    dest = dest_dir / f"memori-{dt.datetime.now():%Y%m%d-%H%M%S}.db"
+    src = sqlite3.connect(f"file:{dirpath / 'memori.db'}?mode=ro", uri=True, timeout=5)
+    dst = sqlite3.connect(str(dest))
+    with dst:
+        src.backup(dst)
+    ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
+    src.close()
+    dst.close()
+    out = [Check(g, "Berkas cadangan", "ok" if ok == "ok" else "fail", f"{dest} ({human_bytes(dest.stat().st_size)}), verifikasi: {ok}")]
+    old = sorted(dest_dir.glob("memori-*.db"))[:-keep] if keep > 0 else []
+    for p in old:
+        p.unlink()
+    out.append(Check(g, "Rotasi", "info", f"simpan {keep} terbaru, hapus {len(old)} yang lama"))
+    return out
+
+
+# ----------------------------------------------------------------- STB lewat SSH
+def check_stb(host: str, user: str, port: int, service: str) -> list[Check]:
+    g = f"STB {host}"
+    if not shutil.which("ssh"):
+        return [Check(g, "SSH", "fail", "perintah ssh tidak ada (pkg install openssh)")]
+    remote = ("uptime -p; echo ---; df -P / | tail -1; echo ---; free -m | sed -n 2p; echo ---; "
+              f"systemctl is-active {service} 2>&1; echo ---; date +%s; echo ---; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null")
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-p", str(port), f"{user}@{host}", remote]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return [Check(g, "SSH", "fail", "waktu habis (STB mati / beda jaringan?)")]
+    if r.returncode != 0:
+        err = (r.stderr.strip().splitlines() or ["gagal tersambung"])[-1]
+        hint = " | login kunci diperlukan: ssh-keygen lalu ssh-copy-id; sambung manual sekali untuk menyimpan host key" if "Permission denied" in err or "Host key" in err else ""
+        return [Check(g, "SSH", "fail", redact(err)[:100] + hint)]
+    parts = [p.strip() for p in r.stdout.split("---")]
+    parts += [""] * (6 - len(parts))
+    out = [Check(g, "SSH", "ok", f"tersambung sebagai {user}"), Check(g, "Uptime", "info", parts[0] or "?")]
+    try:
+        pct = float(parts[1].split()[4].rstrip("%"))
+        out.append(Check(g, "Disk /", level_by_pct(pct, 85, 95), parts[1].split()[2] + " KB terpakai", pct))
+    except (IndexError, ValueError):
+        out.append(Check(g, "Disk /", "info", "tidak terbaca"))
+    try:
+        f = parts[2].split()
+        pct = (int(f[1]) - int(f[6])) / int(f[1]) * 100
+        out.append(Check(g, "Memori", level_by_pct(pct, 85, 95), f"{int(f[1]) - int(f[6])} / {f[1]} MB", pct))
+    except (IndexError, ValueError):
+        out.append(Check(g, "Memori", "info", "tidak terbaca"))
+    out.append(Check(g, f"Service {service}", "ok" if parts[3] == "active" else "fail", parts[3] or "?"))
+    try:
+        skew = abs(int(parts[4]) - time.time())
+        out.append(Check(g, "Jam sistem", "ok" if skew < 60 else "warn", f"selisih {skew:.0f} detik dari perangkat ini" + ("" if skew < 60 else " (cek NTP: timedatectl)")))
+    except ValueError:
+        pass
+    try:
+        temp = int(parts[5]) / 1000
+        out.append(Check(g, "Suhu CPU", "ok" if temp < 70 else "warn" if temp < 80 else "fail", f"{temp:.0f} °C", min(100.0, temp)))
+    except ValueError:
+        pass
+    return out
+
+
+# ----------------------------------------------------------------- tampilan hasil
+def summarize(checks: list[Check]) -> tuple[dict, int]:
+    cnt = {"ok": 0, "info": 0, "warn": 0, "fail": 0}
+    for c in checks:
+        cnt[c.level] += 1
+    code = max((LEVEL_RANK[c.level] for c in checks), default=0)
+    return cnt, code
+
+
+def header(title: str) -> None:
+    now = dt.datetime.now().astimezone()
+    print(paint("1;36", f"OpsDeck {VERSION}") + paint("2", f"  |  {platform.node()}  |  {now:%Y-%m-%d %H:%M:%S %Z}  |  {title}"))
+    print(paint("2", "─" * 72))
+
+
+def render(checks: list[Check]) -> int:
+    group = None
+    for c in checks:
+        if c.group != group:
+            group = c.group
+            print("\n" + paint("1", f"▌ {group}"))
+        extra = (bar(c.pct) + "  ") if c.pct is not None else ""
+        print(f"  {badge(c.level)} {c.name:<18} {extra}{c.detail}")
+    cnt, code = summarize(checks)
+    verdict = {0: paint("1;32", "SEHAT"), 1: paint("1;33", "PERLU PERHATIAN"), 2: paint("1;31", "ADA YANG GAGAL")}[code]
+    print("\n" + paint("2", "─" * 72))
+    print(f"Ringkasan: {cnt['ok']} OK · {cnt['warn']} peringatan · {cnt['fail']} gagal · {cnt['info']} info   →   {verdict}")
+    return code
+
+
+def to_markdown(checks: list[Check]) -> str:
+    now = dt.datetime.now().astimezone()
+    cnt, code = summarize(checks)
+    lines = [f"# Laporan Kesehatan OpsDeck", "", f"- Waktu: {now:%Y-%m-%d %H:%M:%S %Z}", f"- Host: {platform.node()}",
+             f"- Ringkasan: {cnt['ok']} OK, {cnt['warn']} peringatan, {cnt['fail']} gagal", f"- Status: {['SEHAT', 'PERLU PERHATIAN', 'ADA YANG GAGAL'][code]}", "",
+             "| Kelompok | Pemeriksaan | Status | Detail |", "|---|---|---|---|"]
+    label = {"ok": "OK", "info": "INFO", "warn": "WARN", "fail": "FAIL"}
+    for c in checks:
+        lines.append(f"| {c.group} | {c.name} | {label[c.level]} | {c.detail.replace('|', '/')} |")
+    return "\n".join(lines) + "\n"
+
+
+def collect(args, parts: list[str]) -> list[Check]:
+    checks: list[Check] = []
+    if "status" in parts:
+        checks += check_system()
+    if "net" in parts:
+        checks += check_net()
+    if "bot" in parts:
+        checks += check_bot(find_bot_dir(args.dir))
+    return checks
+
+
+def emit(args, checks: list[Check], title: str) -> int:
+    if args.json:
+        cnt, code = summarize(checks)
+        print(json.dumps({"generated": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "host": platform.node(),
+                          "summary": cnt, "exit_code": code, "checks": [asdict(c) for c in checks]}, ensure_ascii=False, indent=2))
+        return code
+    header(title)
+    return render(checks)
+
+
+# ----------------------------------------------------------------- konfigurasi .env (tanpa mencetak rahasia)
+def env_set(path: Path, key: str, value: str) -> None:
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    pat = re.compile(rf"^[ \t]*{re.escape(key)}[ \t]*=.*$", re.M)
+    line = f"{key}={value}"
+    text = pat.sub(lambda m: line, text, count=1) if pat.search(text) else text.rstrip("\n") + ("\n" if text else "") + line + "\n"
+    path.write_text(text, encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def bot_source(d: Path) -> str:
+    try:
+        return (d / "bot.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+# ----------------------------------------------------------------- kontrol bot (tmux)
+def have_tmux() -> bool:
+    return bool(shutil.which("tmux"))
+
+
+def tmux_alive() -> bool:
+    return have_tmux() and subprocess.run(["tmux", "has-session", "-t", "luna"], capture_output=True).returncode == 0
+
+
+def bot_start(d: Path) -> str:
+    if not have_tmux():
+        return "tmux belum terpasang (pkg install tmux / apt install tmux)"
+    if tmux_alive():
+        return "bot sudah berjalan di sesi tmux 'luna'"
+    if bot_processes():
+        return "ada proses bot.py di luar tmux; hentikan dulu (Ctrl+C di terminalnya) agar tidak bentrok token"
+    if shutil.which("termux-wake-lock"):
+        subprocess.run(["termux-wake-lock"], capture_output=True)
+    script = d / "jalankan.sh"
+    inner = f"bash {shlex.quote(str(script))}" if script.exists() else (
+        f"cd {shlex.quote(str(d))} && while true; do {shlex.quote(sys.executable)} bot.py >> luna.log 2>&1; sleep 10; done")
+    r = subprocess.run(["tmux", "new", "-d", "-s", "luna", inner], capture_output=True, text=True)
+    return "bot dimulai di sesi tmux 'luna'" if r.returncode == 0 else "gagal memulai: " + (r.stderr.strip() or "tidak diketahui")
+
+
+def bot_stop() -> str:
+    if not have_tmux():
+        return "tmux belum terpasang"
+    if not tmux_alive():
+        return "sesi 'luna' tidak ada (bot tidak berjalan lewat tmux)"
+    subprocess.run(["tmux", "kill-session", "-t", "luna"], capture_output=True)
+    return "bot dihentikan"
+
+
+def follow_log(path: Path, first: int = 30) -> None:
+    if not path.exists():
+        print("luna.log belum ada.")
+        return
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()[-first:]:
+        print(redact(ln))
+    print(paint("2", "--- mengikuti log, Ctrl+C untuk kembali ---"))
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            f.seek(0, 2)
+            while True:
+                line = f.readline()
+                if line:
+                    print(redact(line.rstrip()))
+                else:
+                    time.sleep(0.5)
+    except KeyboardInterrupt:
+        print()
+
+
+# ----------------------------------------------------------------- update lewat git
+def git(d: Path, *a: str, timeout: float = 60) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, "", str(e)
+
+
+def check_update(d: Path, pull: bool = False) -> tuple[list[Check], list[str]]:
+    g, changed = "Update", []
+    if not shutil.which("git"):
+        return [Check(g, "git", "fail", "git belum terpasang (pkg install git / apt install git)")], changed
+    if not (d / ".git").exists():
+        return [Check(g, "Repositori", "warn", "folder ini bukan repo git. Clone dulu: git clone URL_REPO ~/luna-baru, lalu pindahkan .env dan memori.db")], changed
+    _, branch, _ = git(d, "rev-parse", "--abbrev-ref", "HEAD")
+    _, rev, _ = git(d, "rev-parse", "--short", "HEAD")
+    _, msg, _ = git(d, "log", "-1", "--format=%s")
+    out = [Check(g, "Versi lokal", "info", f"{branch} @ {rev}: {msg[:60]}")]
+    rc, _, err = git(d, "fetch", "--quiet")
+    if rc != 0:
+        return out + [Check(g, "Fetch", "fail", redact(err)[:110] or "gagal menghubungi remote")], changed
+    rc, cnt, _ = git(d, "rev-list", "--left-right", "--count", "HEAD...@{u}")
+    if rc != 0:
+        return out + [Check(g, "Upstream", "warn", "cabang belum terhubung ke remote (git push -u origin " + branch + ")")], changed
+    ahead, behind = (int(x) for x in cnt.split())
+    _, dirty, _ = git(d, "status", "--porcelain", "--untracked-files=no")
+    if behind == 0:
+        out.append(Check(g, "Status", "ok", "sudah versi terbaru" + (f" ({ahead} commit lokal belum di-push)" if ahead else "")))
+        return out, changed
+    _, log, _ = git(d, "log", "--oneline", "-n", "5", "HEAD..@{u}")
+    out.append(Check(g, "Status", "warn", f"tertinggal {behind} commit | terbaru: " + log.splitlines()[0][:70]))
+    if not pull:
+        return out + [Check(g, "Tindakan", "info", "jalankan 'opsdeck update --pull' atau menu Update untuk menarik")], changed
+    if dirty:
+        return out + [Check(g, "Pull", "fail", "ada perubahan lokal belum di-commit; commit atau stash dulu")], changed
+    rc, _, err = git(d, "pull", "--ff-only", timeout=120)
+    if rc != 0:
+        return out + [Check(g, "Pull", "fail", redact(err)[:110] or "gagal (riwayat bercabang?)")], changed
+    _, files, _ = git(d, "diff", "--name-only", "ORIG_HEAD", "HEAD")
+    changed = files.splitlines()
+    out.append(Check(g, "Pull", "ok", f"{len(changed)} berkas diperbarui: " + ", ".join(changed[:6]) + (" ..." if len(changed) > 6 else "")))
+    return out, changed
+
+
+# ----------------------------------------------------------------- pindai rilis (sebelum upload ke GitHub)
+RISKY_NAMES = [(".env", "fail", "berisi kunci/token"), ("*.db", "fail", "database pribadi (riwayat chat)"), ("*.sqlite*", "fail", "database pribadi"),
+               ("*.log", "fail", "log bisa memuat data pribadi"), ("*.pem", "fail", "kunci privat"), ("*.key", "fail", "kunci privat"),
+               ("id_rsa*", "fail", "kunci SSH privat"), (".opsdeck.json", "warn", "konfigurasi lokal"), ("persona.txt", "warn", "persona pribadi, pastikan nyaman dipublikasikan"),
+               ("*.bak*", "warn", "salinan cadangan (kemungkinan memuat isi lama)"), ("opsdeck-report-*.md", "warn", "laporan kesehatan lokal")]
+SKIP_DIRS = {".git", "__pycache__", "venv", ".venv", "node_modules"}
+
+
+def scan_files(root: Path, staged: bool = False) -> list[Check]:
+    g = "Pindai rilis"
+    files: list[str] = []
+    mode = ""
+    if shutil.which("git") and (root / ".git").exists():
+        if staged:
+            _, o, _ = git(root, "diff", "--cached", "--name-only", "--diff-filter=ACM")
+            mode = "berkas yang akan di-commit (staged)"
+        else:
+            _, o, _ = git(root, "ls-files", "--cached", "--others", "--exclude-standard")
+            mode = "berkas yang akan masuk repo (sesuai .gitignore)"
+        files = [x for x in o.splitlines() if x]
+    else:
+        mode = "SEMUA berkas (folder ini bukan repo git, .gitignore belum berlaku)"
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [x for x in dn if x not in SKIP_DIRS]
+            files += [str((Path(dp) / f).relative_to(root)) for f in fn]
+    out = [Check(g, "Cakupan", "info", f"{len(files)} {mode}")]
+    bad = 0
+    for rel in sorted(files):
+        p = root / rel
+        name = p.name
+        for pat, lvl, why in RISKY_NAMES:
+            if fnmatch.fnmatch(name, pat) or (pat == ".env" and name == ".env"):
+                out.append(Check(g, "Berkas pribadi", lvl, f"{rel}: {why}"))
+                bad += 1
+                break
+        try:
+            size = p.stat().st_size
+        except OSError:
+            continue
+        if size > 5_000_000:
+            out.append(Check(g, "Berkas besar", "warn", f"{rel} ({human_bytes(size)})"))
+            bad += 1
+        if size < 2_000_000 and not name.endswith((".db", ".png", ".jpg", ".zip", ".ogg", ".mp3")):
+            try:
+                text = p.read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                if SECRET_RE.search(line):
+                    out.append(Check(g, "Rahasia di isi", "fail", f"{rel} baris {i} memuat pola token/kunci (nilai disembunyikan)"))
+                    bad += 1
+                    break
+    if bad == 0:
+        out.append(Check(g, "Hasil", "ok", "tidak ada rahasia atau berkas pribadi terdeteksi"))
+    return out
+
+
+def install_hook(root: Path) -> Check:
+    g = "Pindai rilis"
+    hooks = root / ".git" / "hooks"
+    if not hooks.is_dir():
+        return Check(g, "Hook pre-commit", "warn", "folder .git tidak ada (jalankan git init dulu)")
+    hook = hooks / "pre-commit"
+    hook.write_text('#!/bin/sh\n# dipasang oleh OpsDeck: mencegah commit yang memuat rahasia / berkas pribadi\n'
+                    'root="$(git rev-parse --show-toplevel)"\n'
+                    f'"{sys.executable}" "{Path(__file__).resolve()}" scan --staged --dir "$root"\ncode=$?\n'
+                    '[ "$code" -ge 2 ] && { echo "OpsDeck: commit dibatalkan (ada rahasia/berkas pribadi)"; exit 1; }\nexit 0\n', encoding="utf-8")
+    hook.chmod(0o755)
+    return Check(g, "Hook pre-commit", "ok", f"terpasang di {hook}")
+
+
+# ----------------------------------------------------------------- pasang perintah 'opsdeck'
+def install_launcher(arg: str | None = None) -> list[Check]:
+    g = "Instalasi"
+    prefix = os.environ.get("PREFIX", "")
+    termux = "com.termux" in prefix and (Path(prefix) / "bin").is_dir()
+    bindir = Path(prefix) / "bin" if termux else Path.home() / ".local" / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    wrapper = bindir / "opsdeck"
+    sh = str(Path(prefix) / "bin" / "sh") if termux else "/bin/sh"
+    wrapper.write_text(f'#!{sh}\nexec "{sys.executable}" "{Path(__file__).resolve()}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    out = [Check(g, "Perintah", "ok", f"{wrapper}  →  ketik: opsdeck")]
+    d = find_bot_dir(arg)
+    if d:
+        cfg = cfg_load()
+        cfg["dir"] = str(d)
+        cfg_save(cfg)
+        out.append(Check(g, "Folder bot", "ok", f"{d} (disimpan di ~/.opsdeck.json)"))
+    else:
+        out.append(Check(g, "Folder bot", "warn", "bot.py belum ditemukan; pakai --dir atau set LUNA_DIR"))
+    if not termux and str(bindir) not in os.environ.get("PATH", "").split(":"):
+        out.append(Check(g, "PATH", "warn", f"tambahkan ke ~/.bashrc: export PATH=\"{bindir}:$PATH\""))
+    return out
+
+
+# ----------------------------------------------------------------- menu interaktif
+class Keluar(Exception):
+    pass
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        raise Keluar
+
+
+def confirm(prompt: str, default: bool = False) -> bool:
+    s = ask(prompt + (" [Y/n] " if default else " [y/N] ")).lower()
+    return default if not s else s in ("y", "ya", "yes")
+
+
+def pause() -> None:
+    try:
+        input(paint("2", "\nTekan Enter untuk kembali..."))
+    except EOFError:
+        raise Keluar
+
+
+def clear() -> None:
+    if sys.stdout.isatty():
+        print("\033[2J\033[H", end="")
+
+
+def title_bar(text: str) -> None:
+    now = dt.datetime.now().astimezone()
+    print(paint("1;36", f"OpsDeck {VERSION}") + paint("2", f"  |  {platform.node()}  |  {now:%d %b %Y %H:%M}  |  ") + paint("1", text))
+    print(paint("2", "─" * 64))
+
+
+TOGGLES = [("PROACTIVE", "Sapa duluan", ["1", "0"], "proactive_tick", "0"),
+           ("NYARIIN", "Nyariin / kangen", ["1", "0"], "nyariin_tick", "1"),
+           ("SAPA_AKTIF", "Sapaan pagi-siang-malam", ["1", "0"], "sapaan_tick", "1"),
+           ("VOICE_REPLY", "Balasan suara (auto/always/never)", ["auto", "always", "never"], "on_voice", "auto"),
+           ("IMAGE_PROVIDER", "Gambar / selfie", ["pollinations", "gemini", "none"], None, "pollinations"),
+           ("STT_PROVIDER", "Mendengar voice note (STT)", ["gemini", "openai", "none"], "on_voice", "gemini"),
+           ("TTS_PROVIDER", "Berbicara (TTS)", ["edge", "gemini", "openai", "none"], "on_voice", "edge")]
+OFF_VALUES = {"0", "none", "never"}
+
+
+def v_int(lo: int, hi: int):
+    return lambda s: (s.isdigit() and lo <= int(s) <= hi, f"harus angka {lo}-{hi}")
+
+
+def v_float(lo: float, hi: float):
+    def f(s):
+        try:
+            return lo <= float(s) <= hi, f"harus angka {lo:g}-{hi:g}"
+        except ValueError:
+            return False, f"harus angka {lo:g}-{hi:g}"
+    return f
+
+
+def v_tz(s: str):
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(s)
+        return True, ""
+    except Exception:
+        return False, "zona waktu tidak dikenal (contoh: Asia/Jakarta, Asia/Makassar)"
+
+
+def v_sapa(s: str):
+    ok = bool(re.fullmatch(r"[A-Za-z_]+=\d{1,2}:\d{2}-\d{1,2}:\d{2}(,[A-Za-z_]+=\d{1,2}:\d{2}-\d{1,2}:\d{2})*", s))
+    return ok, "format: pagi=06:30-08:30,siang=11:45-13:15,malam=21:30-22:45"
+
+
+def v_text(s: str):
+    return bool(s) and len(s) <= 120 and "\n" not in s, "tidak boleh kosong"
+
+
+SETTINGS = [("NAMA_AI", "Nama AI", v_text), ("PANGGILAN", "Panggilan untukmu", v_text), ("TZ_NAME", "Zona waktu", v_tz),
+            ("ACTIVE_FROM", "Jam aktif sapa duluan: mulai (0-23)", v_int(0, 23)), ("ACTIVE_TO", "Jam aktif sapa duluan: selesai (1-24)", v_int(1, 24)),
+            ("NYARIIN_FROM", "Jam aktif nyariin: mulai (0-23)", v_int(0, 23)), ("NYARIIN_TO", "Jam aktif nyariin: selesai (1-24)", v_int(1, 24)),
+            ("SAPA_JADWAL", "Jadwal sapaan rutin", v_sapa), ("MODEL", "Model AI utama", v_text), ("FALLBACK_MODELS", "Model cadangan (pisah koma)", lambda s: (len(s) <= 300, "terlalu panjang")),
+            ("TEMPERATURE", "Kreativitas jawaban (0-2, saran 0.9-1.2)", v_float(0, 2)), ("DEBOUNCE", "Jeda tunggu sebelum membalas (detik)", v_float(0, 60)),
+            ("MAX_CHARS", "Panjang maksimal balasan (huruf)", v_int(40, 2000)), ("TTS_VOICE", "Suara TTS (mis. id-ID-GadisNeural)", v_text)]
+SECRETS = [("TELEGRAM_TOKEN", "Token bot Telegram", lambda s: bool(re.fullmatch(r"\d{6,}:[A-Za-z0-9_-]{30,}", s)), "format: 123456789:AA... (dari @BotFather)"),
+           ("API_KEY", "Kunci API AI utama (Gemini/Claude/dll.)", lambda s: len(s) >= 20 and " " not in s, "terlalu pendek atau mengandung spasi"),
+           ("STT_API_KEY", "Kunci Groq/OpenAI untuk mendengar suara (opsional)", lambda s: len(s) >= 20 and " " not in s, "terlalu pendek atau mengandung spasi")]
+
+
+def offer_restart(d: Path) -> None:
+    if confirm("Restart bot sekarang agar perubahan berlaku?", True):
+        print(bot_stop()); time.sleep(1); print(bot_start(d))
+
+
+def menu_fitur(d: Path) -> None:
+    envp, changed = d / ".env", False
+    while True:
+        env = parse_env(envp) if envp.exists() else {}
+        src = bot_source(d)
+        clear(); title_bar("Fitur: aktifkan / matikan")
+        for i, (key, label, opts, feat, default) in enumerate(TOGGLES, 1):
+            cur = env.get(key, default)
+            shown = paint("31" if cur in OFF_VALUES else "32", cur) + ("" if key in env else paint("2", " (bawaan)"))
+            miss = "" if (feat is None or re.search(rf"def {feat}\b", src)) else paint("33", "  ← belum terpasang di bot.py")
+            print(f"  {i}  {label:<36} {shown}{miss}")
+        print("  0  Kembali\n")
+        c = ask("Nomor untuk mengganti nilainya> ")
+        if c in ("", "0"):
+            break
+        if c.isdigit() and 1 <= int(c) <= len(TOGGLES):
+            key, label, opts, _, default = TOGGLES[int(c) - 1]
+            cur = env.get(key, default)
+            nxt = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
+            env_set(envp, key, nxt)
+            changed = True
+    if changed:
+        offer_restart(d)
+
+
+def menu_setelan(d: Path) -> None:
+    envp, changed = d / ".env", False
+    while True:
+        env = parse_env(envp) if envp.exists() else {}
+        clear(); title_bar("Pengaturan & kunci")
+        for i, (key, label, _) in enumerate(SETTINGS, 1):
+            print(f"  {i:>2}  {label:<44} {env.get(key, paint('2', '(bawaan)'))}")
+        base = len(SETTINGS)
+        print(paint("2", "  ──── rahasia (nilai tidak pernah ditampilkan) ────"))
+        for j, (key, label, _, _) in enumerate(SECRETS, 1):
+            print(f"  {base + j:>2}  {label:<44} " + (paint("32", "terisi") if env.get(key) else paint("31", "kosong")))
+        print("   0  Kembali\n")
+        c = ask("Nomor yang mau diubah> ")
+        if c in ("", "0"):
+            break
+        if not c.isdigit():
+            continue
+        n = int(c)
+        if 1 <= n <= base:
+            key, label, val = SETTINGS[n - 1]
+            new = ask(f"{label}\nNilai baru (kosong = batal)> ")
+            if not new:
+                continue
+            ok, why = val(new)
+            if not ok:
+                print(paint("31", f"Ditolak: {why}")); time.sleep(1.2); continue
+            env_set(envp, key, new); changed = True
+            print(paint("32", "Tersimpan.")); time.sleep(0.6)
+        elif base < n <= base + len(SECRETS):
+            key, label, val, why = SECRETS[n - base - 1]
+            try:
+                new = getpass.getpass(f"{label}\nTempel nilai baru (tidak terlihat; kosong = batal)> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                raise Keluar
+            if not new:
+                continue
+            if not val(new):
+                print(paint("31", f"Ditolak: {why}")); time.sleep(1.5); continue
+            env_set(envp, key, new); changed = True
+            print(paint("32", "Tersimpan (tidak ditampilkan).")); time.sleep(0.8)
+    if changed:
+        offer_restart(d)
+
+
+def menu_kontrol(d: Path) -> None:
+    while True:
+        clear(); title_bar("Kontrol bot")
+        print("  " + state_line(d) + "\n")
+        print("  1  Mulai bot\n  2  Hentikan bot\n  3  Restart bot\n  4  Lihat log (40 baris terakhir, lalu mengikuti)\n  0  Kembali\n")
+        c = ask("Pilih> ")
+        if c in ("", "0"):
+            return
+        if c == "1":
+            print(bot_start(d))
+        elif c == "2":
+            if confirm("Hentikan bot?"):
+                print(bot_stop())
+        elif c == "3":
+            print(bot_stop()); time.sleep(1); print(bot_start(d))
+        elif c == "4":
+            follow_log(d / "luna.log"); continue
+        else:
+            continue
+        pause()
+
+
+def show(checks: list[Check], title: str) -> None:
+    clear(); title_bar(title); render(checks)
+
+
+def state_line(d: Path) -> str:
+    pids = bot_processes()
+    dot = paint("32", "●") if pids else paint("31", "●")
+    parts = [f"{dot} " + (f"berjalan (PID {pids[0]})" if pids else "mati")]
+    if have_tmux():
+        parts.append("tmux luna: " + ("aktif" if tmux_alive() else "tidak ada"))
+    lp = d / "luna.log"
+    if lp.exists():
+        parts.append("log " + human_age(time.time() - lp.stat().st_mtime) + " lalu")
+    return "Bot  : " + " · ".join(parts)
+
+
+def repo_line(d: Path) -> str:
+    if shutil.which("git") and (d / ".git").exists():
+        _, br, _ = git(d, "rev-parse", "--abbrev-ref", "HEAD")
+        _, rv, _ = git(d, "rev-parse", "--short", "HEAD")
+        return f"Repo : {br} @ {rv}"
+    return "Repo : bukan repo git"
+
+
+def pkg_version(name: str) -> str:
+    try:
+        from importlib.metadata import version
+        return version(name)
+    except Exception:
+        return "belum terpasang"
+
+
+def info_page(d: Path | None) -> list[Check]:
+    g = "Info"
+    out = [Check(g, "OpsDeck", "info", f"v{VERSION} | {Path(__file__).resolve()}"),
+           Check(g, "Python", "info", f"{platform.python_version()} | {sys.executable}"),
+           Check(g, "Paket", "info", f"python-telegram-bot {pkg_version('python-telegram-bot')}, httpx {pkg_version('httpx')}, edge-tts {pkg_version('edge-tts')}")]
+    if d:
+        src = bot_source(d)
+        out.append(Check(g, "Folder bot", "info", str(d)))
+        out.append(Check(g, "Fitur di bot.py", "info", ", ".join(label for fn, label in FEATURES if re.search(rf"def {fn}\b", src)) or "-"))
+        out.append(Check(g, "Konfigurasi OpsDeck", "info", f"{CFG_PATH} ({'ada' if CFG_PATH.exists() else 'belum ada'})"))
+    out.append(Check(g, "Bantuan", "info", "opsdeck --help | opsdeck scan | opsdeck update --pull | opsdeck backup"))
+    return out
+
+
+def menu_main(args) -> int:
+    d = find_bot_dir(args.dir)
+    if not d:
+        print(paint("33", "bot.py tidak ditemukan. Jalankan dari folder bot, atau pakai: opsdeck --dir FOLDER"))
+        return 1
+    cfg = cfg_load()
+    items = [("1", "Status perangkat"), ("2", "Cek jaringan"), ("3", "Kesehatan bot"), ("4", "Dasbor langsung"), None,
+             ("5", "Kontrol bot (mulai / hentikan / restart / log)"), ("6", "Fitur: aktifkan / matikan"), ("7", "Pengaturan & kunci"),
+             ("8", "Cadangan memori"), None, ("9", "Update dari GitHub"), ("10", "Cek STB (SSH)"), ("11", "Pindai sebelum upload ke GitHub"),
+             ("12", "Laporan Markdown"), ("13", "Info & bantuan"), None, ("0", "Keluar")]
+    while True:
+        try:
+            clear(); title_bar("menu utama")
+            print("  " + state_line(d)); print("  " + repo_line(d) + "\n")
+            for it in items:
+                print(paint("2", "  " + "─" * 30) if it is None else f"  {it[0]:>2}  {it[1]}")
+            c = ask("\nPilih> ")
+            if c in ("0", "q", "keluar"):
+                return 0
+            if c == "1": show(check_system(), "Status perangkat"); pause()
+            elif c == "2": print("Mengukur..."); show(check_net(), "Jaringan"); pause()
+            elif c == "3": show(check_bot(d), "Kesehatan bot"); pause()
+            elif c == "4":
+                try:
+                    while True:
+                        clear(); title_bar("dasbor langsung (Ctrl+C untuk kembali)")
+                        render(check_system() + check_bot(d)); time.sleep(5)
+                except KeyboardInterrupt:
+                    pass
+            elif c == "5": menu_kontrol(d)
+            elif c == "6": menu_fitur(d)
+            elif c == "7": menu_setelan(d)
+            elif c == "8": show(do_backup(d, 14), "Cadangan memori"); pause()
+            elif c == "9":
+                print("Memeriksa GitHub...")
+                checks, changed = check_update(d)
+                show(checks, "Update dari GitHub")
+                if any(x.name == "Status" and x.level == "warn" for x in checks) and confirm("\nTarik pembaruan sekarang?", True):
+                    checks, changed = check_update(d, pull=True); show(checks, "Update dari GitHub")
+                    if "requirements.txt" in changed and confirm("requirements.txt berubah. Pasang paket baru?", True):
+                        subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(d / "requirements.txt")])
+                    if changed:
+                        if "opsdeck.py" in changed:
+                            print(paint("33", "OpsDeck sendiri ikut diperbarui; jalankan ulang 'opsdeck' untuk memakai versi baru."))
+                        offer_restart(d)
+                pause()
+            elif c == "10":
+                host = ask(f"Alamat STB [{cfg.get('stb_host', '')}]> ") or cfg.get("stb_host", "")
+                if not host:
+                    continue
+                user = ask(f"User SSH [{cfg.get('stb_user', 'root')}]> ") or cfg.get("stb_user", "root")
+                cfg.update({"stb_host": host, "stb_user": user}); cfg_save(cfg)
+                print("Menyambung..."); show(check_stb(host, user, 22, "pacarai"), "STB"); pause()
+            elif c == "11":
+                show(scan_files(d), "Pindai sebelum upload ke GitHub")
+                if (d / ".git").exists() and not (d / ".git" / "hooks" / "pre-commit").exists() and confirm("\nPasang pre-commit hook agar commit berisi rahasia otomatis ditolak?", True):
+                    print(install_hook(d).detail)
+                pause()
+            elif c == "12":
+                checks = check_system() + check_net() + check_bot(d)
+                path = Path(f"opsdeck-report-{dt.datetime.now():%Y%m%d-%H%M}.md")
+                path.write_text(to_markdown(checks), encoding="utf-8")
+                show(checks, "Laporan"); print(f"\nLaporan disimpan: {path.resolve()}"); pause()
+            elif c == "13": show(info_page(d), "Info & bantuan"); pause()
+        except KeyboardInterrupt:
+            print(); continue
+
+
+# ----------------------------------------------------------------- main
+def main(argv=None) -> int:
+    global COLOR
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dir", help="folder bot (berisi bot.py); bawaan: LUNA_DIR, ~/.opsdeck.json, ~/luna, ~/ai, ./")
+    common.add_argument("--json", action="store_true", help="keluaran JSON")
+    grp = common.add_mutually_exclusive_group()
+    grp.add_argument("--color", action="store_true", help="paksa warna")
+    grp.add_argument("--no-color", action="store_true", help="matikan warna")
+    ap = argparse.ArgumentParser(prog="opsdeck", description="OpsDeck: toolkit operasional untuk Termux / Linux. Tanpa argumen: menu interaktif.", parents=[common])
+    sub = ap.add_subparsers(dest="cmd")
+    for name, helptext in (("status", "kesehatan perangkat"), ("net", "latensi jaringan"), ("bot", "kesehatan bot Luna"), ("all", "status + net + bot"),
+                           ("menu", "menu interaktif"), ("install", "pasang perintah 'opsdeck'")):
+        sub.add_parser(name, help=helptext, parents=[common])
+    b = sub.add_parser("backup", help="cadangkan memori.db", parents=[common])
+    b.add_argument("--keep", type=int, default=14, help="jumlah cadangan yang disimpan (bawaan 14)")
+    u = sub.add_parser("update", help="cek / tarik pembaruan dari GitHub", parents=[common])
+    u.add_argument("--pull", action="store_true", help="langsung tarik (git pull --ff-only)")
+    sc = sub.add_parser("scan", help="pindai rahasia & berkas pribadi sebelum upload", parents=[common])
+    sc.add_argument("--staged", action="store_true", help="hanya berkas yang di-stage (untuk hook)")
+    sc.add_argument("--hook", action="store_true", help="pasang pre-commit hook")
+    s = sub.add_parser("stb", help="cek STB lewat SSH", parents=[common])
+    s.add_argument("host")
+    s.add_argument("--user", default="root")
+    s.add_argument("--port", type=int, default=22)
+    s.add_argument("--service", default="pacarai")
+    r = sub.add_parser("report", help="laporan Markdown", parents=[common])
+    r.add_argument("--out", help="berkas keluaran (bawaan: opsdeck-report-TANGGAL.md)")
+    r.add_argument("--stb", help="sertakan cek STB untuk host ini")
+    w = sub.add_parser("watch", help="dasbor langsung", parents=[common])
+    w.add_argument("--interval", type=float, default=5.0)
+    w.add_argument("--net", action="store_true", help="sertakan cek jaringan (lebih lambat)")
+    args = ap.parse_args(argv)
+    COLOR = args.color or (sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ and not args.json)
+    cmd = args.cmd or ("menu" if sys.stdin.isatty() and sys.stdout.isatty() else "all")
+
+    if cmd == "menu":
+        try:
+            return menu_main(args)
+        except (Keluar, KeyboardInterrupt):
+            print("\nSampai jumpa.")
+            return 0
+    if cmd in ("status", "net", "bot"):
+        return emit(args, collect(args, [cmd]), cmd)
+    if cmd == "all":
+        return emit(args, collect(args, ["status", "net", "bot"]), "ringkasan")
+    if cmd == "install":
+        return emit(args, install_launcher(args.dir), "instalasi")
+    if cmd == "backup":
+        return emit(args, do_backup(find_bot_dir(args.dir), args.keep), "cadangan")
+    if cmd == "update":
+        d = find_bot_dir(args.dir)
+        if not d:
+            return emit(args, [Check("Update", "Folder", "fail", "bot.py tidak ditemukan (pakai --dir)")], "update")
+        return emit(args, check_update(d, pull=args.pull)[0], "update")
+    if cmd == "scan":
+        root = Path(args.dir).expanduser().resolve() if args.dir else (find_bot_dir(None) or Path.cwd())
+        checks = scan_files(root, staged=args.staged)
+        if args.hook:
+            checks.append(install_hook(root))
+        return emit(args, checks, f"pindai rilis: {root}")
+    if cmd == "stb":
+        return emit(args, check_stb(args.host, args.user, args.port, args.service), "STB")
+    if cmd == "report":
+        checks = collect(args, ["status", "net", "bot"])
+        if args.stb:
+            checks += check_stb(args.stb, "root", 22, "pacarai")
+        path = Path(args.out or f"opsdeck-report-{dt.datetime.now():%Y%m%d-%H%M}.md")
+        path.write_text(to_markdown(checks), encoding="utf-8")
+        code = emit(args, checks, "laporan") if not args.json else summarize(checks)[1]
+        if not args.json:
+            print(f"Laporan Markdown disimpan: {path.resolve()}")
+        return code
+    if cmd == "watch":
+        parts = ["status", "bot"] + (["net"] if args.net else [])
+        try:
+            while True:
+                checks = collect(args, parts)
+                if sys.stdout.isatty():
+                    print("\033[2J\033[H", end="")
+                header(f"watch tiap {args.interval:g} dtk (Ctrl+C keluar)")
+                render(checks)
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            print("\nberhenti.")
+            return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

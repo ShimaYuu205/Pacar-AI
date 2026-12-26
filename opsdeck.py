@@ -14,6 +14,7 @@ Perintah:
   install            pasang perintah 'opsdeck' agar bisa dipanggil dari mana saja
   update             cek / tarik pembaruan dari GitHub (git pull --ff-only)
   scan               pindai rahasia & berkas pribadi sebelum upload ke GitHub (--hook: pasang pre-commit)
+  1..13              nomor menu sebagai jalan pintas: 'opsdeck 11' sama dengan 'opsdeck scan'
 
 Opsi umum: --dir FOLDER_BOT   --json   --color / --no-color
 Kode keluar: 0 semua baik, 1 ada peringatan, 2 ada yang gagal (cocok untuk cron/skrip).
@@ -618,12 +619,18 @@ def check_update(d: Path, pull: bool = False) -> tuple[list[Check], list[str]]:
     if not (d / ".git").exists():
         return [Check(g, "Repositori", "warn", "folder ini bukan repo git. Clone dulu: git clone URL_REPO ~/luna-baru, lalu pindahkan .env dan memori.db")], changed
     _, branch, _ = git(d, "rev-parse", "--abbrev-ref", "HEAD")
-    _, rev, _ = git(d, "rev-parse", "--short", "HEAD")
+    _, ver, _ = git(d, "describe", "--tags", "--always")
     _, msg, _ = git(d, "log", "-1", "--format=%s")
-    out = [Check(g, "Versi lokal", "info", f"{branch} @ {rev}: {msg[:60]}")]
-    rc, _, err = git(d, "fetch", "--quiet")
+    out = [Check(g, "Versi lokal", "info", (f"terkunci di rilis {ver}" if branch == "HEAD" else f"{branch} @ {ver}") + f": {msg[:60]}")]
+    rc, _, err = git(d, "fetch", "--quiet", "--tags")
     if rc != 0:
         return out + [Check(g, "Fetch", "fail", redact(err)[:110] or "gagal menghubungi remote")], changed
+    _, tags, _ = git(d, "tag", "--sort=-v:refname")
+    newest = tags.splitlines()[0] if tags else ""
+    if newest:
+        out.append(Check(g, "Rilis terbaru", "ok" if ver == newest else "info", newest + (" (sama dengan versi lokal)" if ver == newest else "")))
+    if branch == "HEAD":
+        return out + [Check(g, "Pindah versi", "info", f"git checkout {newest or '1.0'} untuk rilis tertentu, atau git checkout main untuk mengikuti versi terbaru")], changed
     rc, cnt, _ = git(d, "rev-list", "--left-right", "--count", "HEAD...@{u}")
     if rc != 0:
         return out + [Check(g, "Upstream", "warn", "cabang belum terhubung ke remote (git push -u origin " + branch + ")")], changed
@@ -653,6 +660,13 @@ RISKY_NAMES = [(".env", "fail", "berisi kunci/token"), ("*.db", "fail", "databas
                ("id_rsa*", "fail", "kunci SSH privat"), (".opsdeck.json", "warn", "konfigurasi lokal"), ("persona.txt", "warn", "persona pribadi, pastikan nyaman dipublikasikan"),
                ("*.bak*", "warn", "salinan cadangan (kemungkinan memuat isi lama)"), ("opsdeck-report-*.md", "warn", "laporan kesehatan lokal")]
 SKIP_DIRS = {".git", "__pycache__", "venv", ".venv", "node_modules"}
+
+
+def real_secret(line: str) -> bool:
+    """Pola token/kunci asli. Contoh palsu (xxxxxxxx, 00000000, dst.) dan baris bertanda 'opsdeck:ignore' diabaikan."""
+    if "opsdeck:ignore" in line:
+        return False
+    return any(not re.search(r"(.)\1{7,}", m.group(0)) for m in SECRET_RE.finditer(line))
 
 
 def scan_files(root: Path, staged: bool = False) -> list[Check]:
@@ -695,7 +709,7 @@ def scan_files(root: Path, staged: bool = False) -> list[Check]:
             except OSError:
                 continue
             for i, line in enumerate(text.splitlines(), 1):
-                if SECRET_RE.search(line):
+                if real_secret(line):
                     out.append(Check(g, "Rahasia di isi", "fail", f"{rel} baris {i} memuat pola token/kunci (nilai disembunyikan)"))
                     bad += 1
                     break
@@ -945,8 +959,8 @@ def state_line(d: Path) -> str:
 def repo_line(d: Path) -> str:
     if shutil.which("git") and (d / ".git").exists():
         _, br, _ = git(d, "rev-parse", "--abbrev-ref", "HEAD")
-        _, rv, _ = git(d, "rev-parse", "--short", "HEAD")
-        return f"Repo : {br} @ {rv}"
+        _, rv, _ = git(d, "describe", "--tags", "--always")
+        return "Repo : " + (f"rilis {rv}" if br == "HEAD" else f"{br} @ {rv}")
     return "Repo : bukan repo git"
 
 
@@ -1040,17 +1054,52 @@ def menu_main(args) -> int:
             print(); continue
 
 
+NUMBER_CMDS = {1: "status", 2: "net", 3: "bot", 4: "watch", 8: "backup", 9: "update", 11: "scan", 12: "report"}
+
+
+def run_number(n: int, args) -> int:
+    """Nomor menu sebagai jalan pintas: 'opsdeck 11' sama dengan 'opsdeck scan'."""
+    if n in NUMBER_CMDS:
+        base = (["--dir", args.dir] if args.dir else []) + (["--json"] if args.json else []) + (["--color"] if args.color else []) + (["--no-color"] if args.no_color else [])
+        return main([NUMBER_CMDS[n]] + base)
+    d = find_bot_dir(args.dir)
+    if n in (5, 6, 7, 13) and not d:
+        print(paint("33", "bot.py tidak ditemukan. Jalankan dari folder bot, atau pakai: opsdeck --dir FOLDER"))
+        return 1
+    if n == 5:
+        menu_kontrol(d)
+    elif n == 6:
+        menu_fitur(d)
+    elif n == 7:
+        menu_setelan(d)
+    elif n == 10:
+        cfg = cfg_load()
+        host = ask(f"Alamat STB [{cfg.get('stb_host', '')}]> ") or cfg.get("stb_host", "")
+        if not host:
+            return 1
+        user = ask(f"User SSH [{cfg.get('stb_user', 'root')}]> ") or cfg.get("stb_user", "root")
+        cfg.update({"stb_host": host, "stb_user": user})
+        cfg_save(cfg)
+        return emit(args, check_stb(host, user, 22, "pacarai"), "STB")
+    elif n == 13:
+        return emit(args, info_page(d), "info")
+    else:
+        print("Nomor menu yang tersedia: 1 sampai 13")
+        return 1
+    return 0
+
+
 # ----------------------------------------------------------------- main
 def main(argv=None) -> int:
     global COLOR
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--dir", help="folder bot (berisi bot.py); bawaan: LUNA_DIR, ~/.opsdeck.json, ~/luna, ~/ai, ./")
-    common.add_argument("--json", action="store_true", help="keluaran JSON")
+    common.add_argument("--dir", default=argparse.SUPPRESS, help="folder bot (berisi bot.py); bawaan: LUNA_DIR, ~/.opsdeck.json, ~/luna, ~/ai, ./")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="keluaran JSON")
     grp = common.add_mutually_exclusive_group()
-    grp.add_argument("--color", action="store_true", help="paksa warna")
-    grp.add_argument("--no-color", action="store_true", help="matikan warna")
+    grp.add_argument("--color", action="store_true", default=argparse.SUPPRESS, help="paksa warna")
+    grp.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help="matikan warna")
     ap = argparse.ArgumentParser(prog="opsdeck", description="OpsDeck: toolkit operasional untuk Termux / Linux. Tanpa argumen: menu interaktif.", parents=[common])
-    sub = ap.add_subparsers(dest="cmd")
+    sub = ap.add_subparsers(dest="cmd", metavar="perintah")
     for name, helptext in (("status", "kesehatan perangkat"), ("net", "latensi jaringan"), ("bot", "kesehatan bot Luna"), ("all", "status + net + bot"),
                            ("menu", "menu interaktif"), ("install", "pasang perintah 'opsdeck'")):
         sub.add_parser(name, help=helptext, parents=[common])
@@ -1072,9 +1121,20 @@ def main(argv=None) -> int:
     w = sub.add_parser("watch", help="dasbor langsung", parents=[common])
     w.add_argument("--interval", type=float, default=5.0)
     w.add_argument("--net", action="store_true", help="sertakan cek jaringan (lebih lambat)")
+    for i in range(1, 14):
+        sub.add_parser(str(i), help=argparse.SUPPRESS, parents=[common])   # jalan pintas nomor menu
     args = ap.parse_args(argv)
+    for k, v in (("dir", None), ("json", False), ("color", False), ("no_color", False)):   # opsi umum boleh di depan atau di belakang perintah
+        if not hasattr(args, k):
+            setattr(args, k, v)
     COLOR = args.color or (sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ and not args.json)
     cmd = args.cmd or ("menu" if sys.stdin.isatty() and sys.stdout.isatty() else "all")
+    if cmd.isdigit():
+        try:
+            return run_number(int(cmd), args)
+        except (Keluar, KeyboardInterrupt):
+            print()
+            return 0
 
     if cmd == "menu":
         try:
@@ -1130,4 +1190,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:   # mis. keluaran dialirkan ke head
+        sys.stderr.close()
+        sys.exit(0)

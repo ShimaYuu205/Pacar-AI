@@ -1,25 +1,25 @@
 # --- rahasia & data pribadi: JANGAN PERNAH di-commit ---
 .env
+.env.lama-*
 *.db
 *.sqlite*
 *.log
+cadangan/
 backups/
+laporan/
 persona.txt
+persona.txt.lama-*
 .opsdeck.json
 opsdeck-report-*.md
 *.pem
 *.key
 id_rsa*
 
-# --- cadangan & sampah lokal ---
+# --- salinan & sampah lokal ---
+arsip-lokal/
 *.bak
 *.bak-*
+*.lama
 __pycache__/
 venv/
 .venv/
-
-# --- skrip patch lama (isinya sudah menyatu di bot.py) ---
-terapkan.py
-tambah_*.py
-patch_fix.py
-perpendek.py

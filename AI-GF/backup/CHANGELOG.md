@@ -1,0 +1,13 @@
+# Riwayat versi
+
+Setiap versi tersimpan di folder bernama sama dan bisa dicoba lewat 'opsdeck setup'.
+
+## v1.2 (2026-12-28)
+
+- pemasang bertahap dan tata letak baru
+- Fitur: Nyariin / kangen, Sapaan pagi-siang-malam, Pengingat, Voice note, Balas pesan terlewat, Balasan singkat, Sapa duluan
+
+## Sebelum snapshot pertama
+
+Fitur ditambahkan bertahap lewat skrip di `../tools/` (urutan: terapkan, tambah_pengingat, perpendek, tambah_jeda, tambah_nyariin, tambah_sapaan, tambah_suara, tambah_pulih):
+penanganan kuota dan waktu, pengingat, balasan singkat, jeda ala manusia, nyariin, sapaan rutin, voice note, dan balas pesan terlewat.

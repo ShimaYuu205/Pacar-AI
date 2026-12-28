@@ -49,7 +49,7 @@ import urllib.request
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
-VERSION = "1.2"
+VERSION = "1.3"
 BOT_SUBDIR = "AI-GF"
 REPO_URL = os.environ.get("OPSDECK_REPO", "https://github.com/ShimaYuu205/Pacar-AI.git")
 RAW_URL = os.environ.get("OPSDECK_RAW", "https://raw.githubusercontent.com/ShimaYuu205/Pacar-AI/main/opsdeck.py")
@@ -583,29 +583,273 @@ def tmux_alive() -> bool:
     return have_tmux() and subprocess.run(["tmux", "has-session", "-t", "luna"], capture_output=True).returncode == 0
 
 
-def bot_start(d: Path) -> str:
-    if not have_tmux():
-        return "tmux belum terpasang (pkg install tmux / apt install tmux)"
-    if tmux_alive():
-        return "bot sudah berjalan di sesi tmux 'luna'"
+SHORT_PERSONA_EXAMPLE = """Kamu adalah {nama}, teman ngobrol yang hangat, santai, dan peduli.
+- Panggil pengguna dengan sebutan "{panggilan}".
+- Balas singkat, natural seperti chat sehari-hari (1-3 kalimat).
+- Hindari bahasa kaku atau terlalu formal.
+- Ingat konteks obrolan sebelumnya dan sesekali tanya balik dengan tulus.
+"""
+
+
+def write_run_script(d: Path, py: str | None = None) -> Path:
+    """Buat/perbarui jalankan.sh sesuai direktori bot asli (tidak hardcode)."""
+    py_bin = py or cfg_load().get("python") or sys.executable
+    sc = d / "jalankan.sh"
+    sh = "/data/data/com.termux/files/usr/bin/bash" if is_termux() and Path("/data/data/com.termux/files/usr/bin/bash").exists() else "/bin/bash"
+    sc.write_text(
+        f"#!{sh}\n"
+        f"cd {shlex.quote(str(d.resolve()))} || exit 1\n"
+        f"while true; do\n"
+        f"  {shlex.quote(py_bin)} bot.py >> luna.log 2>&1\n"
+        f"  sleep 10\n"
+        f"done\n",
+        encoding="utf-8",
+    )
+    try:
+        sc.chmod(0o755)
+    except OSError:
+        pass
+    return sc
+
+
+def pid_file(d: Path) -> Path:
+    return d / ".luna.pid"
+
+
+def use_tmux_enabled() -> bool:
+    return bool(cfg_load().get("use_tmux", have_tmux()))
+
+
+def bot_start(d: Path, foreground: bool = False) -> str:
+    d = d.resolve()
+    py = cfg_load().get("python") or sys.executable
+    if not (d / "bot.py").exists():
+        return f"bot.py tidak ditemukan di {d}"
+    script = write_run_script(d, py)
+
+    if foreground:
+        if bot_processes():
+            return "ada proses bot.py yang sudah berjalan; hentikan dulu agar tidak bentrok token"
+        print(paint("32", f"Menjalankan bot di {d} (Ctrl+C untuk berhenti)..."))
+        subprocess.run([py, "bot.py"], cwd=str(d))
+        return "bot dihentikan"
+
+    if use_tmux_enabled() and have_tmux():
+        if tmux_alive():
+            return "bot sudah berjalan di sesi tmux 'luna'"
+        if bot_processes():
+            return "ada proses bot.py di luar tmux; hentikan dulu agar tidak bentrok token"
+        if shutil.which("termux-wake-lock"):
+            subprocess.run(["termux-wake-lock"], capture_output=True)
+        r = subprocess.run(["tmux", "new", "-d", "-s", "luna", f"bash {shlex.quote(str(script))}"], capture_output=True, text=True)
+        return "bot dimulai di sesi tmux 'luna'" if r.returncode == 0 else "gagal memulai: " + (r.stderr.strip() or "tidak diketahui")
+
     if bot_processes():
-        return "ada proses bot.py di luar tmux; hentikan dulu (Ctrl+C di terminalnya) agar tidak bentrok token"
+        return "bot sudah berjalan (tanpa tmux)"
     if shutil.which("termux-wake-lock"):
         subprocess.run(["termux-wake-lock"], capture_output=True)
-    script = d / "jalankan.sh"
-    inner = f"bash {shlex.quote(str(script))}" if script.exists() else (
-        f"cd {shlex.quote(str(d))} && while true; do {shlex.quote(cfg_load().get('python') or sys.executable)} bot.py >> luna.log 2>&1; sleep 10; done")
-    r = subprocess.run(["tmux", "new", "-d", "-s", "luna", inner], capture_output=True, text=True)
-    return "bot dimulai di sesi tmux 'luna'" if r.returncode == 0 else "gagal memulai: " + (r.stderr.strip() or "tidak diketahui")
+    logf = open(d / "luna.log", "ab")
+    proc = subprocess.Popen([py, "bot.py"], cwd=str(d), stdout=logf, stderr=logf, start_new_session=True)
+    pid_file(d).write_text(str(proc.pid), encoding="utf-8")
+    return f"bot dimulai tanpa tmux (PID {proc.pid}) di {d}"
 
 
-def bot_stop() -> str:
-    if not have_tmux():
-        return "tmux belum terpasang"
-    if not tmux_alive():
-        return "sesi 'luna' tidak ada (bot tidak berjalan lewat tmux)"
-    subprocess.run(["tmux", "kill-session", "-t", "luna"], capture_output=True)
-    return "bot dihentikan"
+def bot_stop(d: Path | None = None) -> str:
+    stopped = []
+    if have_tmux() and tmux_alive():
+        subprocess.run(["tmux", "kill-session", "-t", "luna"], capture_output=True)
+        stopped.append("sesi tmux 'luna'")
+    if d and pid_file(d).exists():
+        try:
+            pid = int(pid_file(d).read_text(encoding="utf-8").strip())
+            os.kill(pid, 15)
+            stopped.append(f"PID {pid}")
+        except (OSError, ValueError):
+            pass
+        try:
+            pid_file(d).unlink()
+        except OSError:
+            pass
+    for pid in bot_processes():
+        try:
+            os.kill(pid, 15)
+            stopped.append(f"PID {pid}")
+        except OSError:
+            pass
+    return ("bot dihentikan (" + ", ".join(dict.fromkeys(stopped)) + ")") if stopped else "bot tidak sedang berjalan"
+
+
+def probe_model_detail(key: str, model: str) -> tuple[str, str, str, float]:
+    """Mengembalikan (model, status, catatan, detik). status: ok | limit | busy | fail"""
+    t0 = time.perf_counter()
+    code, body = http_call(
+        "POST",
+        f"{GEMINI_BASE}/v1beta/models/{model}:generateContent",
+        key,
+        {"contents": [{"parts": [{"text": "Balas hanya dengan satu kata: OK"}]}], "generationConfig": {"maxOutputTokens": 100, "temperature": 0}},
+        timeout=20,
+    )
+    sec = time.perf_counter() - t0
+    if code == 200 and body.get("candidates"):
+        return model, "ok", "aktif & merespons", sec
+    msg = (body.get("error", {}) or {}).get("message", "")
+    msg_short = msg.replace("\n", " ").strip()[:80]
+    if code == 429:
+        return model, "limit", "limit/cooldown (429)" + (f" | {msg_short}" if msg_short else ""), sec
+    if code == 503:
+        return model, "busy", "server sibuk (503)", sec
+    note = {404: "tidak tersedia (404)", 400: "ditolak (400)", 401: "kunci ditolak (401)", 403: "tidak diizinkan (403)", 0: "jaringan gagal"}.get(code, f"kode {code}")
+    return model, "fail", note + (f" | {msg_short}" if msg_short else ""), sec
+
+
+def check_providers_menu(d: Path) -> None:
+    envp = d / ".env"
+    env = parse_env(envp) if envp.exists() else {}
+    clear()
+    title_bar("Cek provider & model Gemini")
+    key = env.get("API_KEY", "")
+    if placeholder(key) or len(key) < 20:
+        print(paint("31", "API_KEY belum diisi atau tidak valid di .env."))
+        pause()
+        return
+    print(f"Model utama saat ini   : {env.get('MODEL', '-')}")
+    print(f"Model cadangan saat ini: {env.get('FALLBACK_MODELS', '-')}\n")
+    print("Mengambil semua model Gemini yang mendukung generateContent...")
+    code, body = http_call("GET", f"{GEMINI_BASE}/v1beta/models?pageSize=200", key)
+    if code != 200:
+        print(paint("31", f"Gagal mengambil daftar model (kode {code})."))
+        pause()
+        return
+    skip = ("tts", "image", "embedding", "live", "audio", "transcribe", "translate", "robotics", "omni", "computer", "aqa", "imagen", "veo")
+    names = [
+        m["name"].split("/", 1)[1]
+        for m in body.get("models", [])
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+    ]
+    cands = sorted(n for n in names if n.startswith("gemini") and not any(k in n for k in skip))
+    print(f"Menguji {len(cands)} model (tiap uji memakai 1 request)...\n")
+    with cf.ThreadPoolExecutor(max_workers=5) as ex:
+        res = list(ex.map(lambda m: probe_model_detail(key, m), cands))
+    order = {"ok": 0, "limit": 1, "busy": 2, "fail": 3}
+    res.sort(key=lambda r: (order.get(r[1], 9), r[0]))
+    cnt = {"ok": 0, "limit": 0, "busy": 0, "fail": 0}
+    for i, (m, st, note, sec) in enumerate(res, 1):
+        cnt[st] = cnt.get(st, 0) + 1
+        mark = {"ok": paint("32", "✔"), "limit": paint("33", "⏳"), "busy": paint("33", "⚠"), "fail": paint("31", "✘")}[st]
+        extra = f"  {sec:.1f} dtk" if st == "ok" else ""
+        print(f"  {i:>2}  {m:<34} {mark} {note}{extra}")
+    print(paint("2", f"\nRingkasan: {cnt['ok']} aktif · {cnt['limit']} limit/cooldown · {cnt['busy']} sibuk · {cnt['fail']} gagal"))
+    good = [i for i, r in enumerate(res, 1) if r[1] == "ok"]
+    if good and confirm("\nPerbarui MODEL & FALLBACK_MODELS di .env dari hasil di atas?", False):
+        raw = ask("Pilih nomor (pisah spasi/koma, pertama = utama; Enter = semua yang ✔)> ")
+        picks = [int(x) for x in re.split(r"[,\s]+", raw) if x.isdigit()] if raw else good
+        picks = [p for p in dict.fromkeys(picks) if 1 <= p <= len(res)]
+        if picks:
+            chosen = [res[p - 1][0] for p in picks]
+            env_set(envp, "MODEL", chosen[0])
+            env_set(envp, "FALLBACK_MODELS", ",".join(chosen[1:]))
+            print(paint("32", f"Tersimpan: utama={chosen[0]}, cadangan={','.join(chosen[1:]) or '-'}"))
+            offer_restart(d)
+    pause()
+
+
+def menu_persona(d: Path) -> None:
+    pfile = d / "persona.txt"
+    exfile = d / "persona.example.txt"
+    env = parse_env(d / ".env") if (d / ".env").exists() else {}
+    nama = env.get("NAMA_AI", "Luna")
+    panggilan = env.get("PANGGILAN", "kamu")
+    while True:
+        clear()
+        title_bar("Persona bot")
+        print(f"Berkas: {pfile} ({'ada' if pfile.exists() else 'belum ada'})\n")
+        print("  1  Lihat persona saat ini")
+        print("  2  Ubah / tulis persona baru")
+        print("  3  Pakai contoh singkat (disarankan untuk mulai cepat)")
+        print("  4  Reset ke persona bawaan (Luna / persona.example.txt)")
+        print("  0  Kembali\n")
+        c = ask("Pilih> ")
+        if c in ("", "0"):
+            return
+        if c == "1":
+            clear()
+            title_bar("Isi persona.txt")
+            print(pfile.read_text(encoding="utf-8", errors="replace") if pfile.exists() else paint("33", "persona.txt belum ada."))
+            pause()
+        elif c == "2":
+            clear()
+            title_bar("Tulis persona baru")
+            print("Ketik persona baris demi baris. Akhiri dengan satu baris bertuliskan: SELESAI\n(Kosongkan & ketik SELESAI untuk batal)\n")
+            lines = []
+            while True:
+                ln = ask("")
+                if ln == "SELESAI":
+                    break
+                lines.append(ln)
+            text = "\n".join(lines).strip()
+            if text:
+                if pfile.exists():
+                    bak = d / f"persona.txt.lama-{dt.datetime.now():%Y%m%d-%H%M%S}"
+                    shutil.copy2(pfile, bak)
+                    print(f"Cadangan lama: {bak.name}")
+                pfile.write_text(text + "\n", encoding="utf-8")
+                print(paint("32", "persona.txt diperbarui."))
+                offer_restart(d)
+            pause()
+        elif c == "3":
+            sample = SHORT_PERSONA_EXAMPLE.format(nama=nama, panggilan=panggilan)
+            print("\n" + paint("2", sample))
+            if confirm("Pakai contoh singkat ini untuk persona.txt?", True):
+                pfile.write_text(sample, encoding="utf-8")
+                print(paint("32", "persona.txt diperbarui."))
+                offer_restart(d)
+            pause()
+        elif c == "4":
+            if exfile.exists() and confirm("Reset persona.txt ke persona.example.txt (Luna)?", False):
+                shutil.copy2(exfile, pfile)
+                print(paint("32", "persona.txt direset ke contoh bawaan."))
+                offer_restart(d)
+            pause()
+
+
+def menu_tmux(d: Path) -> None:
+    while True:
+        cfg = cfg_load()
+        cur = bool(cfg.get("use_tmux", have_tmux()))
+        clear()
+        title_bar("Pengaturan tmux & jalur run")
+        print(f"  tmux terpasang  : {'ya' if have_tmux() else 'tidak'}")
+        print(f"  Mode saat ini   : {paint('32', 'tmux aktif') if cur else paint('33', 'tanpa tmux (nohup / background)')}")
+        print(f"  Folder bot      : {d.resolve()}")
+        print(f"  Skrip jalankan  : {d / 'jalankan.sh'}\n")
+        print("  1  Aktifkan mode tmux")
+        print("  2  Matikan mode tmux (jalan background tanpa tmux)")
+        print("  3  Buat ulang jalankan.sh sesuai folder bot saat ini")
+        print("  4  Jalankan bot langsung di foreground (tanpa tmux, Ctrl+C berhenti)")
+        print("  0  Kembali\n")
+        c = ask("Pilih> ")
+        if c in ("", "0"):
+            return
+        if c == "1":
+            if not have_tmux():
+                print(paint("33", "tmux belum terpasang (pkg install tmux / apt install tmux)."))
+            else:
+                cfg["use_tmux"] = True
+                cfg_save(cfg)
+                print(paint("32", "Mode tmux diaktifkan."))
+            pause()
+        elif c == "2":
+            cfg["use_tmux"] = False
+            cfg_save(cfg)
+            print(paint("32", "Mode tmux dimatikan. 'opsdeck start' akan memakai nohup background."))
+            pause()
+        elif c == "3":
+            sc = write_run_script(d)
+            print(paint("32", f"jalankan.sh diperbarui ke: {d.resolve()} ({sc})"))
+            pause()
+        elif c == "4":
+            bot_start(d, foreground=True)
+            pause()
 
 
 def follow_log(path: Path, first: int = 30) -> None:
@@ -1033,7 +1277,8 @@ def menu_main(args) -> int:
              ("5", "Kontrol bot (mulai / hentikan / restart / log)"), ("6", "Fitur: aktifkan / matikan"), ("7", "Pengaturan & kunci"),
              ("8", "Cadangan memori"), None, ("9", "Update dari GitHub"), ("10", "Cek STB (SSH)"), ("11", "Pindai sebelum upload ke GitHub"),
              ("12", "Laporan Markdown"), ("13", "Info & bantuan"), None,
-             ("14", "Pemasangan: setup / lanjutkan pengisian"), ("15", "Update OpsDeck (tools)"), ("16", "Rapikan folder"), ("17", "Simpan versi ke backup/"), None, ("0", "Keluar")]
+             ("14", "Pemasangan: setup / lanjutkan pengisian"), ("15", "Update OpsDeck (tools)"), ("16", "Rapikan folder"), ("17", "Simpan versi ke backup/"),
+             ("18", "Cek provider & model (aktif/limit/cooldown)"), ("19", "Lihat / ubah persona"), ("20", "Pengaturan tmux & jalur run"), None, ("0", "Keluar")]
     while True:
         try:
             clear(); title_bar("menu utama")
@@ -1106,6 +1351,12 @@ def menu_main(args) -> int:
                 if ver:
                     show(do_snapshot(d, ver, ask("Catatan singkat perubahan (boleh kosong)> ")), "Simpan versi")
                     pause()
+            elif c == "18":
+                check_providers_menu(d)
+            elif c == "19":
+                menu_persona(d)
+            elif c == "20":
+                menu_tmux(d)
         except KeyboardInterrupt:
             print(); continue
 
@@ -1564,7 +1815,33 @@ def guided_env(d: Path) -> None:
         env_set(envp, "MODEL", main_model)
         env_set(envp, "FALLBACK_MODELS", ",".join(fallbacks))
         print(paint("32", f"  Tersimpan: model utama {main_model}" + (f", cadangan {', '.join(fallbacks)}" if fallbacks else "")))
-        return
+        break
+
+    print(paint("1", "\n⑤ Persona (opsional)"))
+    pfile = d / "persona.txt"
+    env = parse_env(envp)
+    nama = env.get("NAMA_AI", "Luna")
+    panggilan = env.get("PANGGILAN", "kamu")
+    print("  Contoh singkat:\n" + paint("2", "  " + SHORT_PERSONA_EXAMPLE.format(nama=nama, panggilan=panggilan).strip().replace("\n", "\n  ")))
+    print("  1 = pakai yang ada / bawaan Luna (skip)   2 = pakai contoh singkat di atas   3 = tulis sendiri")
+    pc = ask("  Pilih [1]> ") or "1"
+    if pc == "2":
+        pfile.write_text(SHORT_PERSONA_EXAMPLE.format(nama=nama, panggilan=panggilan), encoding="utf-8")
+        print(paint("32", "  persona.txt dibuat dari contoh singkat."))
+    elif pc == "3":
+        print("  Ketik persona baris demi baris, akhiri dengan baris: SELESAI")
+        plines = []
+        while True:
+            ln = ask("  ")
+            if ln == "SELESAI":
+                break
+            plines.append(ln)
+        if plines:
+            pfile.write_text("\n".join(plines).strip() + "\n", encoding="utf-8")
+            print(paint("32", "  persona.txt disimpan."))
+    elif not pfile.exists() and (d / "persona.example.txt").exists():
+        shutil.copy(d / "persona.example.txt", pfile)
+        print("  persona.txt dibuat dari bawaan (Luna).")
 
 
 def install_boot() -> str:
@@ -1588,6 +1865,14 @@ def finish_setup(d: Path) -> None:
     if not ok:
         print(paint("33", f"\nBelum lengkap: {', '.join(miss)}. Lanjutkan kapan saja: opsdeck, lalu menu 14 atau 7."))
         return
+    cfg = cfg_load()
+    if have_tmux():
+        cfg["use_tmux"] = confirm("\nGunakan tmux untuk menjalankan bot di background? (pilih 'n' jika di STB / ingin tanpa tmux)", True)
+    else:
+        cfg["use_tmux"] = False
+    cfg_save(cfg)
+    write_run_script(d, cfg.get("python"))
+    print(f"  jalankan.sh disesuaikan ke: {d.resolve()}")
     if confirm("\nNyalakan bot sekarang?", True):
         print("  " + bot_start(d))
     if is_termux() and confirm("Pasang auto-start setelah HP restart (butuh aplikasi Termux:Boot)?", False):

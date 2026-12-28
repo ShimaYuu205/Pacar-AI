@@ -2,6 +2,11 @@
 
 Setiap versi tersimpan di folder bernama sama dan bisa dicoba lewat 'opsdeck setup'.
 
+## v1.3 (2026-12-28)
+
+- update opsdeck.py for better use
+- Fitur: Nyariin / kangen, Sapaan pagi-siang-malam, Pengingat, Voice note, Balas pesan terlewat, Balasan singkat, Sapa duluan
+
 ## v1.2 (2026-12-28)
 
 - pemasang bertahap dan tata letak baru

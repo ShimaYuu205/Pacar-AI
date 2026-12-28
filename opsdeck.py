@@ -49,7 +49,7 @@ import urllib.request
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
-VERSION = "1.3"
+VERSION = "1.4"
 BOT_SUBDIR = "AI-GF"
 REPO_URL = os.environ.get("OPSDECK_REPO", "https://github.com/ShimaYuu205/Pacar-AI.git")
 RAW_URL = os.environ.get("OPSDECK_RAW", "https://raw.githubusercontent.com/ShimaYuu205/Pacar-AI/main/opsdeck.py")
@@ -739,9 +739,9 @@ def check_providers_menu(d: Path) -> None:
         extra = f"  {sec:.1f} dtk" if st == "ok" else ""
         print(f"  {i:>2}  {m:<34} {mark} {note}{extra}")
     print(paint("2", f"\nRingkasan: {cnt['ok']} aktif · {cnt['limit']} limit/cooldown · {cnt['busy']} sibuk · {cnt['fail']} gagal"))
-    good = [i for i, r in enumerate(res, 1) if r[1] == "ok"]
+    good = [i for i, r in enumerate(res, 1) if r[1] in ("ok", "busy")]
     if good and confirm("\nPerbarui MODEL & FALLBACK_MODELS di .env dari hasil di atas?", False):
-        raw = ask("Pilih nomor (pisah spasi/koma, pertama = utama; Enter = semua yang ✔)> ")
+        raw = ask("Pilih nomor (pisah spasi/koma, pertama = utama; Enter = semua yang ✔ / ⚠ sibuk)> ")
         picks = [int(x) for x in re.split(r"[,\s]+", raw) if x.isdigit()] if raw else good
         picks = [p for p in dict.fromkeys(picks) if 1 <= p <= len(res)]
         if picks:
@@ -907,7 +907,13 @@ def check_update(d: Path, pull: bool = False) -> tuple[list[Check], list[str]]:
     if newest:
         out.append(Check(g, "Rilis terbaru", "ok" if ver == newest else "info", newest + (" (sama dengan versi lokal)" if ver == newest else "")))
     if branch == "HEAD":
-        return out + [Check(g, "Pindah versi", "info", f"git checkout {newest or '1.0'} untuk rilis tertentu, atau git checkout main untuk mengikuti versi terbaru")], changed
+        if not pull:
+            return out + [Check(g, "Status", "warn", f"terkunci di rilis {ver or '(detached)'} | akan otomatis pindah ke 'main' & tarik terbaru")], changed
+        rc_co, _, err_co = git(top, "checkout", "main", timeout=60)
+        if rc_co != 0:
+            return out + [Check(g, "Checkout", "fail", redact(err_co)[:110] or "gagal pindah ke branch main")], changed
+        branch = "main"
+        out.append(Check(g, "Branch", "ok", "otomatis pindah dari detached HEAD ke 'main'"))
     rc, cnt, _ = git(top, "rev-list", "--left-right", "--count", "HEAD...@{u}")
     if rc != 0:
         return out + [Check(g, "Upstream", "warn", "cabang belum terhubung ke remote (git push -u origin " + branch + ")")], changed
@@ -1306,7 +1312,10 @@ def menu_main(args) -> int:
                 print("Memeriksa GitHub...")
                 checks, changed = check_update(d)
                 show(checks, "Update dari GitHub")
-                if any(x.name == "Status" and x.level == "warn" for x in checks) and confirm("\nTarik pembaruan sekarang?", True):
+                if any(x.name == "Repositori" and x.level == "warn" for x in checks):
+                    if confirm("\nUnduh opsdeck.py terbaru langsung ke folder saat ini?", True):
+                        show(self_update(), "Update dari GitHub")
+                elif any(x.name == "Status" and x.level == "warn" for x in checks) and confirm("\nTarik pembaruan terbaru sekarang?", True):
                     checks, changed = check_update(d, pull=True); show(checks, "Update dari GitHub")
                     if "requirements.txt" in changed and confirm("requirements.txt berubah. Pasang paket baru?", True):
                         subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(d / "requirements.txt")])
@@ -1718,20 +1727,28 @@ def choose_models(key: str) -> tuple[str, list[str]] | None:
     with cf.ThreadPoolExecutor(max_workers=4) as ex:
         res = list(ex.map(lambda m: probe_model(key, m), cands))
     print()
+    selectable = []
     for i, (m, ok, note, sec) in enumerate(res, 1):
-        mark = paint("32", "✔") if ok else paint("31", "✘")
+        is_busy = (not ok) and ("sibuk" in note.lower())
+        if ok:
+            mark = paint("32", "✔")
+            selectable.append(i)
+        elif is_busy:
+            mark = paint("33", "⚠")
+            selectable.append(i)
+        else:
+            mark = paint("31", "✘")
         print(f"  {i}  {m:<34} {mark} {note}" + (f"  {sec:.1f} dtk" if ok else ""))
-    good = [i for i, r in enumerate(res, 1) if r[1]]
-    if not good:
-        print(paint("33", "\nTidak ada model yang merespons (kuota habis atau Google sedang sibuk). Coba lagi nanti lewat menu 7."))
+    if not selectable:
+        print(paint("33", "\nTidak ada model yang merespons atau sibuk (kuota habis / jaringan gagal). Coba lagi nanti lewat menu 7."))
         return manual_model()
     while True:
         raw = ask("\nPilih nomor model (boleh banyak, pisah spasi atau koma). Pertama = utama, sisanya cadangan.\n"
-                  "Enter = semua yang ✔> ")
-        picks = [int(x) for x in re.split(r"[,\s]+", raw) if x.isdigit()] if raw else good
-        if picks and all(p in good for p in picks):
+                  "Enter = semua yang ✔ / ⚠ (sibuk)> ")
+        picks = [int(x) for x in re.split(r"[,\s]+", raw) if x.isdigit()] if raw else selectable
+        if picks and all(p in selectable for p in picks):
             break
-        print(paint("31", "Pilih hanya nomor yang bertanda ✔."))
+        print(paint("31", "Pilih hanya nomor yang bertanda ✔ atau ⚠ (sibuk)."))
     chosen = [res[p - 1][0] for p in dict.fromkeys(picks)]
     return chosen[0], chosen[1:]
 
@@ -2055,7 +2072,9 @@ def self_update() -> list[Check]:
     g = "Update OpsDeck"
     me = Path(__file__).resolve()
     if repo_root(me.parent):
-        return check_update(me.parent, pull=True)[0]
+        checks, _ = check_update(me.parent, pull=True)
+        if not any(c.level == "fail" for c in checks):
+            return checks
     try:
         with urllib.request.urlopen(RAW_URL, timeout=20) as r:
             new = r.read().decode("utf-8")

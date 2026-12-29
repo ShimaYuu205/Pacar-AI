@@ -18,6 +18,8 @@ Perintah:
   rapikan            rapikan folder ke tata letak AI-GF/ (backup/, tools/); tidak menghapus apa pun
   snapshot VERSI     simpan bot.py saat ini ke AI-GF/backup/vVERSI + catatan perubahan
   self-update        perbarui opsdeck.py (tools)
+  restore            kembalikan berkas yang terhapus
+  publish            commit, push, tag, dan rilis GitHub
   start|stop|restart nyalakan / hentikan / restart bot;  boot = auto-start Termux:Boot
   1..17              nomor menu sebagai jalan pintas: 'opsdeck 11' sama dengan 'opsdeck scan'
 
@@ -49,7 +51,7 @@ import urllib.request
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
-VERSION = "1.4"
+VERSION = "1.5"
 BOT_SUBDIR = "AI-GF"
 REPO_URL = os.environ.get("OPSDECK_REPO", "https://github.com/ShimaYuu205/Pacar-AI.git")
 RAW_URL = os.environ.get("OPSDECK_RAW", "https://raw.githubusercontent.com/ShimaYuu205/Pacar-AI/main/opsdeck.py")
@@ -61,7 +63,7 @@ LINK_GEMINI = "https://aistudio.google.com/api-keys"
 LINK_GROQ = "https://console.groq.com/keys"
 COLOR = False
 LEVEL_RANK = {"ok": 0, "info": 0, "warn": 1, "fail": 2}
-SECRET_RE = re.compile(r"\d{8,}:[A-Za-z0-9_-]{30,}|gsk_[A-Za-z0-9]{20,}|AQ\.[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}")
+SECRET_RE = re.compile(r"\d{8,}:[A-Za-z0-9_-]{30,}|gsk_[A-Za-z0-9]{20,}|AQ\.[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}")
 
 
 # ----------------------------------------------------------------- tampilan
@@ -591,10 +593,13 @@ SHORT_PERSONA_EXAMPLE = """Kamu adalah {nama}, teman ngobrol yang hangat, santai
 """
 
 
+RUN_SCRIPT = Path.home() / ".opsdeck-jalankan.sh"
+
+
 def write_run_script(d: Path, py: str | None = None) -> Path:
     """Buat/perbarui jalankan.sh sesuai direktori bot asli (tidak hardcode)."""
     py_bin = py or cfg_load().get("python") or sys.executable
-    sc = d / "jalankan.sh"
+    sc = RUN_SCRIPT
     sh = "/data/data/com.termux/files/usr/bin/bash" if is_termux() and Path("/data/data/com.termux/files/usr/bin/bash").exists() else "/bin/bash"
     sc.write_text(
         f"#!{sh}\n"
@@ -821,10 +826,10 @@ def menu_tmux(d: Path) -> None:
         print(f"  tmux terpasang  : {'ya' if have_tmux() else 'tidak'}")
         print(f"  Mode saat ini   : {paint('32', 'tmux aktif') if cur else paint('33', 'tanpa tmux (nohup / background)')}")
         print(f"  Folder bot      : {d.resolve()}")
-        print(f"  Skrip jalankan  : {d / 'jalankan.sh'}\n")
+        print(f"  Skrip jalankan  : {RUN_SCRIPT}\n")
         print("  1  Aktifkan mode tmux")
         print("  2  Matikan mode tmux (jalan background tanpa tmux)")
-        print("  3  Buat ulang jalankan.sh sesuai folder bot saat ini")
+        print("  3  Buat ulang skrip jalankan sesuai folder bot saat ini")
         print("  4  Jalankan bot langsung di foreground (tanpa tmux, Ctrl+C berhenti)")
         print("  0  Kembali\n")
         c = ask("Pilih> ")
@@ -845,7 +850,7 @@ def menu_tmux(d: Path) -> None:
             pause()
         elif c == "3":
             sc = write_run_script(d)
-            print(paint("32", f"jalankan.sh diperbarui ke: {d.resolve()} ({sc})"))
+            print(paint("32", f"Skrip diperbarui ke: {d.resolve()} ({sc})"))
             pause()
         elif c == "4":
             bot_start(d, foreground=True)
@@ -888,53 +893,292 @@ def repo_root(d: Path) -> Path | None:
     return Path(top) if rc == 0 and top else None
 
 
+def find_repo(arg: str | None = None) -> Path | None:
+    """Cari folder repo walaupun bot.py / berkas lain sudah terhapus."""
+    for c in (arg, cfg_load().get("dir"), str(Path(__file__).resolve().parent), "~/Pacar-AI", "~/storage/downloads/Pacar-AI", "."):
+        if not c:
+            continue
+        p = Path(c).expanduser()
+        while not p.exists() and p != p.parent:
+            p = p.parent
+        top = repo_root(p)
+        if top and git(top, "cat-file", "-e", f"HEAD:{BOT_SUBDIR}/bot.py")[0] == 0:
+            return top
+    return None
+
+
+def changed_files(top: Path, kind: str) -> list[str]:
+    _, out, _ = git(top, "diff", "--name-only", f"--diff-filter={kind}", "HEAD")
+    return out.splitlines()
+
+
+def restore_deleted(top: Path, assume_yes: bool = False) -> list[Check]:
+    g = "Pulihkan"
+    gone = changed_files(top, "D")
+    if not gone:
+        return [Check(g, "Berkas", "ok", "tidak ada berkas repo yang hilang")]
+    print("\nBerkas yang hilang:\n" + "\n".join(f"  {i}  {f}" for i, f in enumerate(gone, 1)))
+    if not assume_yes:
+        raw = ask("Nomor yang dikembalikan (Enter = semua, 0 = batal)> ")
+        if raw == "0":
+            return [Check(g, "Dibatalkan", "info", "tidak ada yang diubah")]
+        if raw:
+            gone = [gone[int(x) - 1] for x in re.split(r"[,\s]+", raw) if x.isdigit() and 1 <= int(x) <= len(gone)]
+    if not gone:
+        return [Check(g, "Berkas", "info", "tidak ada nomor yang cocok")]
+    rc, _, err = git(top, "checkout", "HEAD", "--", *gone)
+    if rc != 0:
+        return [Check(g, "Berkas", "fail", redact(err)[:110])]
+    return [Check(g, "Berkas", "ok", f"{len(gone)} berkas dikembalikan"),
+            Check(g, "Catatan", "info", ".env, persona.txt, dan memori.db tidak ada di GitHub; memori.db bisa diambil dari folder cadangan/")]
+
+
+def download_opsdeck(dest: Path) -> list[Check]:
+    g = "Update"
+    try:
+        req = urllib.request.Request(f"{RAW_URL}?t={int(time.time())}", headers={"user-agent": "opsdeck", "cache-control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            new = r.read().decode("utf-8")
+        compile(new, "opsdeck.py", "exec")
+        remote = re.search(r'^VERSION = "([^"]+)"', new, re.M).group(1)
+    except Exception as e:
+        return [Check(g, "Unduh", "fail", f"{type(e).__name__}: {str(e)[:80]} (repo private atau internet bermasalah)")]
+    if dest.exists():
+        if new == dest.read_text(encoding="utf-8"):
+            return [Check(g, "Status", "ok", f"sudah terbaru (v{remote})")]
+        if version_key(remote) < version_key(VERSION):
+            return [Check(g, "Status", "info", f"versi di GitHub (v{remote}) lebih lama; tidak ditimpa")]
+        shutil.copy2(dest, dest.with_name(dest.name + ".bak"))
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_text(new, encoding="utf-8")
+    tmp.replace(dest)
+    return [Check(g, "Status", "ok", f"opsdeck v{remote} diunduh ke {dest}; jalankan ulang")]
+
+
 def check_update(d: Path, pull: bool = False) -> tuple[list[Check], list[str]]:
-    g, changed = "Update", []
+    """Satu pintu update: bot + opsdeck sekaligus dari cabang main."""
+    g = "Update"
     if not shutil.which("git"):
-        return [Check(g, "git", "fail", "git belum terpasang (pkg install git / apt install git)")], changed
+        return [Check(g, "git", "fail", "git belum terpasang (pkg install git / apt install git)")], []
     top = repo_root(d)
     if not top:
-        return [Check(g, "Repositori", "warn", "folder ini bukan repo git. Pasang lewat 'opsdeck setup' (menu 14) atau: git clone URL_REPO")], changed
+        return (download_opsdeck(Path(__file__).resolve()) if pull else [Check(g, "Status", "warn", "bukan repo git; hanya opsdeck.py yang bisa diunduh")]), []
+    rc, _, err = git(top, "fetch", "--quiet", "--tags", "--force", "origin", timeout=120)
+    if rc != 0:
+        return [Check(g, "Fetch", "fail", redact(err)[:110] or "gagal menghubungi GitHub")], []
     _, branch, _ = git(top, "rev-parse", "--abbrev-ref", "HEAD")
-    _, ver, _ = git(top, "describe", "--tags", "--always")
-    _, msg, _ = git(top, "log", "-1", "--format=%s")
-    out = [Check(g, "Versi lokal", "info", (f"terkunci di rilis {ver}" if branch == "HEAD" else f"{branch} @ {ver}") + f": {msg[:60]}")]
-    rc, _, err = git(top, "fetch", "--quiet", "--tags")
-    if rc != 0:
-        return out + [Check(g, "Fetch", "fail", redact(err)[:110] or "gagal menghubungi remote")], changed
-    _, tags, _ = git(top, "tag", "--sort=-v:refname")
-    newest = tags.splitlines()[0] if tags else ""
-    if newest:
-        out.append(Check(g, "Rilis terbaru", "ok" if ver == newest else "info", newest + (" (sama dengan versi lokal)" if ver == newest else "")))
-    if branch == "HEAD":
-        if not pull:
-            return out + [Check(g, "Status", "warn", f"terkunci di rilis {ver or '(detached)'} | akan otomatis pindah ke 'main' & tarik terbaru")], changed
-        rc_co, _, err_co = git(top, "checkout", "main", timeout=60)
-        if rc_co != 0:
-            return out + [Check(g, "Checkout", "fail", redact(err_co)[:110] or "gagal pindah ke branch main")], changed
-        branch = "main"
-        out.append(Check(g, "Branch", "ok", "otomatis pindah dari detached HEAD ke 'main'"))
-    rc, cnt, _ = git(top, "rev-list", "--left-right", "--count", "HEAD...@{u}")
-    if rc != 0:
-        return out + [Check(g, "Upstream", "warn", "cabang belum terhubung ke remote (git push -u origin " + branch + ")")], changed
-    ahead, behind = (int(x) for x in cnt.split())
-    _, dirty, _ = git(top, "status", "--porcelain", "--untracked-files=no")
+    _, cnt, _ = git(top, "rev-list", "--left-right", "--count", "HEAD...origin/main")
+    try:
+        ahead, behind = (int(x) for x in cnt.split())
+    except ValueError:
+        return [Check(g, "Status", "fail", "cabang origin/main tidak ditemukan")], []
+    out = [Check(g, "Versi lokal", "info", f"v{VERSION} | {branch}")]
+    gone = changed_files(top, "D")
+    if gone:
+        out.append(Check(g, "Berkas hilang", "warn", f"{len(gone)} berkas; kembalikan lewat menu 15"))
     if behind == 0:
-        out.append(Check(g, "Status", "ok", "sudah versi terbaru" + (f" ({ahead} commit lokal belum di-push)" if ahead else "")))
-        return out, changed
-    _, log, _ = git(top, "log", "--oneline", "-n", "5", "HEAD..@{u}")
-    out.append(Check(g, "Status", "warn", f"tertinggal {behind} commit | terbaru: " + log.splitlines()[0][:70]))
+        return out + [Check(g, "Status", "ok", "sudah versi terbaru" + (f" ({ahead} commit belum di-push)" if ahead else ""))], []
+    out.append(Check(g, "Status", "warn", f"tertinggal {behind} commit"))
     if not pull:
-        return out + [Check(g, "Tindakan", "info", "jalankan 'opsdeck update --pull' atau menu Update untuk menarik")], changed
-    if dirty:
-        return out + [Check(g, "Pull", "fail", "ada perubahan lokal belum di-commit (mis. versi lama dari backup/); kembalikan atau commit dulu")], changed
-    rc, _, err = git(top, "pull", "--ff-only", timeout=120)
+        return out, []
+    if ahead:
+        return out + [Check(g, "Tarik", "fail", "ada commit lokal yang belum di-push dan GitHub juga berubah; tidak ditimpa. Jalankan: git pull --rebase")], []
+    _, files, _ = git(top, "diff", "--name-only", "HEAD", "origin/main")
+    incoming = files.splitlines()
+    modified = changed_files(top, "M")
+    if "AI-GF/jalankan.sh" in modified:   # ditulis ulang oleh OpsDeck versi lama; aman dikembalikan
+        git(top, "checkout", "HEAD", "--", "AI-GF/jalankan.sh")
+        modified.remove("AI-GF/jalankan.sh")
+    clash = [f for f in modified if f in incoming or branch != "main"]
+    if clash:
+        print("\nBerkas ini kamu ubah di perangkat ini:\n  " + "\n  ".join(clash))
+        if not sys.stdin.isatty() or not confirm("Simpan salinannya ke cadangan/ lalu pakai versi GitHub?", False):
+            return out + [Check(g, "Tarik", "fail", "dibatalkan agar perubahanmu tidak hilang")], []
+        keep = top / "cadangan" / f"update-{dt.datetime.now():%Y%m%d-%H%M%S}"
+        for f in clash:
+            (keep / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(top / f, keep / f)
+        git(top, "checkout", "HEAD", "--", *clash)
+        out.append(Check(g, "Cadangan", "ok", str(keep)))
+    if branch != "main":
+        rc, _, err = git(top, "checkout", "main")
+        if rc != 0:
+            return out + [Check(g, "Pindah ke main", "fail", redact(err)[:110])], []
+    rc, _, err = git(top, "merge", "--ff-only", "origin/main", timeout=120)
     if rc != 0:
-        return out + [Check(g, "Pull", "fail", redact(err)[:110] or "gagal (riwayat bercabang?)")], changed
-    _, files, _ = git(top, "diff", "--name-only", "ORIG_HEAD", "HEAD")
-    changed = files.splitlines()
-    out.append(Check(g, "Pull", "ok", f"{len(changed)} berkas diperbarui: " + ", ".join(changed[:6]) + (" ..." if len(changed) > 6 else "")))
-    return out, changed
+        return out + [Check(g, "Tarik", "fail", redact(err)[:160])], []
+    return out + [Check(g, "Tarik", "ok", f"{len(incoming)} berkas diperbarui; jalankan ulang opsdeck")], incoming
+
+
+# ----------------------------------------------------------------- rilis: commit, push, tag, GitHub release
+def next_version(top: Path) -> str:
+    _, tags, _ = git(top, "tag", "--sort=-v:refname")
+    nums = list(version_key(tags.splitlines()[0])) if tags else [1, -1]
+    nums[-1] += 1
+    cur = file_version(top)
+    return cur if version_key(cur) > version_key(".".join(map(str, nums))) else ".".join(map(str, nums))
+
+
+def file_version(top: Path) -> str:
+    try:
+        return re.search(r'^VERSION = "([^"]*)"', (top / "opsdeck.py").read_text(encoding="utf-8"), re.M).group(1)
+    except (OSError, AttributeError):
+        return "0"
+
+
+def github_slug(top: Path) -> str | None:
+    _, url, _ = git(top, "remote", "get-url", "origin")
+    m = re.search(r"github\.com[:/]+([^/]+)/(.+?)(?:\.git)?/?$", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def github_token() -> str | None:
+    tok = os.environ.get("GITHUB_TOKEN") or cfg_load().get("gh_token")
+    if tok:
+        return tok
+    print("\nPerlu token GitHub untuk push dan membuat Release.\n"
+          "  Buat di: https://github.com/settings/personal-access-tokens/new\n"
+          "  Pilih repo bot saja, izin 'Contents: Read and write'.")
+    tok = ask_secret("Token GitHub", lambda s: s.startswith(("github_pat_", "ghp_")), "harus diawali github_pat_ atau ghp_")
+    if tok and confirm("Simpan token di ~/.opsdeck.json (hanya perangkat ini)?", True):
+        cfg = cfg_load()
+        cfg["gh_token"] = tok
+        cfg_save(cfg)
+    return tok
+
+
+def git_push(top: Path, token: str | None, *refs: str) -> bool:
+    env, helper = dict(os.environ), None
+    args = ["git", "-C", str(top)]
+    if token:
+        sh = os.environ["PREFIX"] + "/bin/sh" if is_termux() else "/bin/sh"
+        helper = Path.home() / ".opsdeck-askpass.sh"
+        helper.write_text(f'#!{sh}\ncase "$1" in Username*) echo x-access-token;; *) echo "$OPSDECK_GH_TOKEN";; esac\n', encoding="utf-8")
+        helper.chmod(0o700)
+        env.update(GIT_ASKPASS=str(helper), OPSDECK_GH_TOKEN=token, GIT_TERMINAL_PROMPT="0")
+        args += ["-c", "credential.helper="]
+    try:
+        return subprocess.run(args + ["push", "--atomic", "origin", *refs], env=env).returncode == 0
+    finally:
+        if helper:
+            helper.unlink(missing_ok=True)
+
+
+def github_release(slug: str, token: str | None, tag: str, notes: str) -> Check:
+    g = "Rilis"
+    manual = f"buat manual: https://github.com/{slug}/releases/new?tag={tag}"
+    if not token:
+        return Check(g, "GitHub Release", "warn", manual)
+    req = urllib.request.Request(f"https://api.github.com/repos/{slug}/releases",
+                                 data=json.dumps({"tag_name": tag, "name": tag, "body": notes}).encode(),
+                                 headers={"authorization": f"Bearer {token}", "accept": "application/vnd.github+json", "user-agent": "opsdeck"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return Check(g, "GitHub Release", "ok", json.loads(r.read())["html_url"])
+    except urllib.error.HTTPError as e:
+        why = {401: "token salah/kedaluwarsa", 403: "token tanpa izin Contents write", 404: "token tidak punya akses ke repo", 422: "release untuk tag ini sudah ada"}.get(e.code, f"kode {e.code}")
+        return Check(g, "GitHub Release", "fail", f"{why}; {manual}")
+    except (OSError, ValueError, KeyError) as e:
+        return Check(g, "GitHub Release", "fail", f"{type(e).__name__}; {manual}")
+
+
+def ask_notes(default: str) -> str:
+    print("\nCatatan rilis, satu poin per baris. Baris kosong = selesai (langsung Enter = otomatis).")
+    lines = []
+    while True:
+        ln = ask("- ")
+        if not ln:
+            break
+        lines.append(f"- {ln}")
+    return "\n".join(lines) or default
+
+
+def publish(d: Path) -> list[Check]:
+    g = "Rilis"
+
+    def fail(what: str, why: str) -> list[Check]:
+        return [Check(g, what, "fail", why)]
+
+    top = repo_root(d)
+    slug = github_slug(top) if top else None
+    if not top or not slug:
+        return fail("Repo", "folder ini bukan repo GitHub")
+    if git(top, "rev-parse", "--abbrev-ref", "HEAD")[1] != "main":
+        return fail("Cabang", "harus di cabang main (jalankan Update dulu)")
+    rc, _, err = git(top, "fetch", "--quiet", "--tags", "origin", timeout=120)
+    if rc != 0:
+        return fail("Fetch", redact(err)[:110])
+    if git(top, "rev-list", "--count", "HEAD..origin/main")[1] != "0":
+        return fail("Sinkron", "GitHub lebih baru; jalankan Update (menu 9) dulu")
+    if changed_files(top, "D"):
+        print(paint("33", "Ada berkas terhapus: " + ", ".join(changed_files(top, "D"))))
+        if not confirm("Ikut HAPUS dari GitHub? (N = batal, kembalikan lewat menu 15)", False):
+            return fail("Berkas hilang", "dibatalkan")
+    for key, label in (("user.name", "Nama untuk commit"), ("user.email", "Email untuk commit")):
+        if not git(top, "config", key)[1]:
+            v = ask(f"{label}> ")
+            if not v:
+                return fail("Identitas git", "wajib diisi")
+            git(top, "config", key, v)
+
+    if "AI-GF/jalankan.sh" in changed_files(top, "M"):   # berisi jalur perangkat ini (ditulis OpsDeck lama)
+        git(top, "checkout", "HEAD", "--", "AI-GF/jalankan.sh")
+    _, dirty, _ = git(top, "status", "--porcelain")
+    ahead = git(top, "rev-list", "--count", "origin/main..HEAD")[1] != "0"
+    head_tags = git(top, "tag", "--points-at", "HEAD")[1].split()
+    if not dirty and not ahead and head_tags:   # sudah di-push & bertag: mungkin Release-nya saja belum ada
+        tag = head_tags[-1]
+        if not confirm(f"Tidak ada perubahan. Buat GitHub Release untuk tag {tag}?", False):
+            return [Check(g, "Status", "ok", "tidak ada yang perlu dirilis")]
+        return [github_release(slug, github_token(), tag, ask_notes(f"Rilis {tag}"))]
+
+    default = next_version(top)
+    ver = ask(f"\nVersi baru [{default}]> ").lstrip("vV") or default
+    if not re.fullmatch(r"\d+(\.\d+){0,3}", ver):
+        return fail("Versi", "format angka, mis. 1.6")
+    if git(top, "rev-parse", "-q", "--verify", f"refs/tags/{ver}")[0] == 0:
+        return fail("Versi", f"tag {ver} sudah ada")
+    if version_key(ver) < version_key(file_version(top)):
+        return fail("Versi", f"lebih rendah dari opsdeck.py (v{file_version(top)}); perangkat lain tidak akan menganggapnya baru")
+    notes = ask_notes("\n".join("- Ubah " + x.split()[-1] for x in dirty.splitlines()[:15]) or f"- Rilis {ver}")
+
+    exclude = top / ".git" / "info" / "exclude"
+    text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    if ".luna.pid" not in text:
+        exclude.write_text(text + "\n.luna.pid\n", encoding="utf-8")
+    ops = top / "opsdeck.py"
+    if ops.exists():   # samakan VERSION dengan tag agar perangkat lain tahu ada yang baru
+        src = ops.read_text(encoding="utf-8")
+        ops.write_text(re.sub(r'^VERSION = "[^"]*"', f'VERSION = "{ver}"', src, count=1, flags=re.M), encoding="utf-8")
+    if confirm("Simpan juga salinan versi ke AI-GF/backup/?", True):
+        do_snapshot(top / BOT_SUBDIR, ver, notes.replace("\n", " "), True)
+
+    git(top, "add", "-A")
+    bad = [c for c in scan_files(top, staged=True) if c.level == "fail"]
+    if bad:
+        git(top, "reset", "-q")
+        return [Check(g, "Dibatalkan", "fail", "ada rahasia/berkas pribadi")] + bad
+    _, staged, _ = git(top, "diff", "--cached", "--name-status")
+    print("\nYang akan dikirim:\n" + (staged or "(commit yang belum di-push)"))
+    if not confirm(f"\nKirim sebagai versi {ver} ke {slug}?", False):
+        git(top, "reset", "-q")
+        return [Check(g, "Dibatalkan", "info", "belum ada yang di-commit")]
+    if staged:
+        rc, out, err = git(top, "commit", "-m", f"versi {ver}", "-m", notes)
+        if rc != 0:
+            return fail("Commit", redact(err or out)[:160])
+    rc, _, err = git(top, "tag", "-a", ver, "-m", notes)
+    if rc != 0:
+        return fail("Tag", redact(err)[:110])
+    token = github_token()
+    if not git_push(top, token, "main", ver):
+        git(top, "tag", "-d", ver)
+        if token and confirm("Push gagal. Hapus token tersimpan?", False):
+            cfg = cfg_load()
+            cfg.pop("gh_token", None)
+            cfg_save(cfg)
+        return fail("Push", "gagal (cek token/internet). Commit tetap tersimpan; ulangi menu 21")
+    return [Check(g, "Push", "ok", f"main dan tag {ver} terkirim"), github_release(slug, token, ver, notes)]
 
 
 # ----------------------------------------------------------------- pindai rilis (sebelum upload ke GitHub)
@@ -1024,7 +1268,19 @@ def install_launcher(arg: str | None = None, script: Path | None = None) -> list
     bindir.mkdir(parents=True, exist_ok=True)
     wrapper = bindir / "opsdeck"
     sh = str(Path(prefix) / "bin" / "sh") if termux else "/bin/sh"
-    wrapper.write_text(f'#!{sh}\nexec "{sys.executable}" "{(script or Path(__file__)).resolve()}" "$@"\n', encoding="utf-8")
+    target = (script or Path(__file__)).resolve()
+    q, qd = shlex.quote(str(target)), shlex.quote(str(target.parent))
+    wrapper.write_text(f"""#!{sh}
+S={q}
+if [ ! -f "$S" ]; then
+  echo "opsdeck.py hilang, memulihkan..."
+  git -C {qd} checkout HEAD -- opsdeck.py 2>/dev/null || {{
+    S="$HOME/.opsdeck-bootstrap.py"
+    curl -fsSL -o "$S" {shlex.quote(RAW_URL)} || exit 1
+  }}
+fi
+exec {shlex.quote(sys.executable)} "$S" "$@"
+""", encoding="utf-8")
     wrapper.chmod(0o755)
     out = [Check(g, "Perintah", "ok", f"{wrapper}  →  ketik: opsdeck")]
     d = find_bot_dir(arg)
@@ -1273,6 +1529,11 @@ def info_page(d: Path | None) -> list[Check]:
 def menu_main(args) -> int:
     d = find_bot_dir(args.dir)
     if not d:
+        top = find_repo(args.dir)
+        if top and changed_files(top, "D"):
+            render(restore_deleted(top))
+            d = find_bot_dir(str(top))
+    if not d:
         print(paint("33", "Bot belum terpasang di perangkat ini. Memulai pemasang..."))
         return run_setup(args)
     ok_env, miss_env = env_ready(d)
@@ -1281,10 +1542,10 @@ def menu_main(args) -> int:
     cfg = cfg_load()
     items = [("1", "Status perangkat"), ("2", "Cek jaringan"), ("3", "Kesehatan bot"), ("4", "Dasbor langsung"), None,
              ("5", "Kontrol bot (mulai / hentikan / restart / log)"), ("6", "Fitur: aktifkan / matikan"), ("7", "Pengaturan & kunci"),
-             ("8", "Cadangan memori"), None, ("9", "Update dari GitHub"), ("10", "Cek STB (SSH)"), ("11", "Pindai sebelum upload ke GitHub"),
+             ("8", "Cadangan memori"), None, ("9", "Update (bot + opsdeck)"), ("10", "Cek STB (SSH)"), ("11", "Pindai sebelum upload ke GitHub"),
              ("12", "Laporan Markdown"), ("13", "Info & bantuan"), None,
-             ("14", "Pemasangan: setup / lanjutkan pengisian"), ("15", "Update OpsDeck (tools)"), ("16", "Rapikan folder"), ("17", "Simpan versi ke backup/"),
-             ("18", "Cek provider & model (aktif/limit/cooldown)"), ("19", "Lihat / ubah persona"), ("20", "Pengaturan tmux & jalur run"), None, ("0", "Keluar")]
+             ("14", "Pemasangan: setup / lanjutkan pengisian"), ("15", "Pulihkan berkas terhapus"), ("16", "Rapikan folder"), ("17", "Simpan versi ke backup/"),
+             ("18", "Cek provider & model (aktif/limit/cooldown)"), ("19", "Lihat / ubah persona"), ("20", "Pengaturan tmux & jalur run"), ("21", "Rilis: commit, push, tag, GitHub release"), None, ("0", "Keluar")]
     while True:
         try:
             clear(); title_bar("menu utama")
@@ -1311,17 +1572,14 @@ def menu_main(args) -> int:
             elif c == "9":
                 print("Memeriksa GitHub...")
                 checks, changed = check_update(d)
-                show(checks, "Update dari GitHub")
-                if any(x.name == "Repositori" and x.level == "warn" for x in checks):
-                    if confirm("\nUnduh opsdeck.py terbaru langsung ke folder saat ini?", True):
-                        show(self_update(), "Update dari GitHub")
-                elif any(x.name == "Status" and x.level == "warn" for x in checks) and confirm("\nTarik pembaruan terbaru sekarang?", True):
-                    checks, changed = check_update(d, pull=True); show(checks, "Update dari GitHub")
-                    if "requirements.txt" in changed and confirm("requirements.txt berubah. Pasang paket baru?", True):
-                        subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(d / "requirements.txt")])
+                show(checks, "Update")
+                if any(x.level == "warn" and x.name == "Status" for x in checks) and confirm("\nPerbarui sekarang?", True):
+                    checks, changed = check_update(d, pull=True); show(checks, "Update")
+                    if f"{BOT_SUBDIR}/requirements.txt" in changed and confirm("requirements.txt berubah. Pasang paket baru?", True):
+                        subprocess.run([cfg_load().get("python") or sys.executable, "-m", "pip", "install", "-r", str(d / "requirements.txt")])
                     if changed:
-                        if "opsdeck.py" in changed:
-                            print(paint("33", "OpsDeck sendiri ikut diperbarui; jalankan ulang 'opsdeck' untuk memakai versi baru."))
+                        top = repo_root(d)
+                        render(install_launcher(str(d), top / "opsdeck.py"))
                         offer_restart(d)
                 pause()
             elif c == "10":
@@ -1347,7 +1605,10 @@ def menu_main(args) -> int:
                 args._from_menu = True
                 run_setup(args)
                 pause()
-            elif c == "15": print("Memeriksa..."); show(self_update(), "Update OpsDeck"); pause()
+            elif c == "15":
+                top = repo_root(d)
+                clear(); title_bar("Pulihkan berkas")
+                render(restore_deleted(top) if top else [Check("Pulihkan", "Repo", "fail", "bukan repo git")]); pause()
             elif c == "16":
                 clear(); title_bar("Rapikan folder")
                 res = apply_tidy(d)
@@ -1366,11 +1627,14 @@ def menu_main(args) -> int:
                 menu_persona(d)
             elif c == "20":
                 menu_tmux(d)
+            elif c == "21":
+                clear(); title_bar("Rilis ke GitHub")
+                render(publish(d)); pause()
         except KeyboardInterrupt:
             print(); continue
 
 
-NUMBER_CMDS = {1: "status", 2: "net", 3: "bot", 4: "watch", 8: "backup", 9: "update", 11: "scan", 12: "report", 14: "setup", 15: "self-update", 16: "rapikan"}
+NUMBER_CMDS = {1: "status", 2: "net", 3: "bot", 4: "watch", 8: "backup", 9: "update", 11: "scan", 12: "report", 14: "setup", 15: "restore", 16: "rapikan", 21: "publish"}
 
 
 def run_number(n: int, args) -> int:
@@ -1388,6 +1652,8 @@ def run_number(n: int, args) -> int:
         menu_fitur(d)
     elif n == 7:
         menu_setelan(d)
+    elif n in (18, 19, 20) and d:
+        {18: check_providers_menu, 19: menu_persona, 20: menu_tmux}[n](d)
     elif n == 10:
         cfg = cfg_load()
         host = ask(f"Alamat STB [{cfg.get('stb_host', '')}]> ") or cfg.get("stb_host", "")
@@ -1406,7 +1672,7 @@ def run_number(n: int, args) -> int:
         ver = ask("Nama versi (mis. 1.2)> ")
         return emit(args, do_snapshot(d, ver, ask("Catatan singkat (boleh kosong)> ")), "versi") if ver else 1
     else:
-        print("Nomor menu yang tersedia: 1 sampai 17")
+        print("Nomor menu yang tersedia: 1 sampai 21")
         return 1
     return 0
 
@@ -1590,6 +1856,8 @@ def importlib_missing(name: str) -> bool:
 def clone_repo(repo: str, root: Path) -> Path | None:
     if (root / ".git").exists():
         print(paint("33", "Folder itu sudah berisi repo; memakai yang ada."))
+        if changed_files(root, "D"):
+            render(restore_deleted(root))
         return find_bot_dir(str(root))
     if root.exists() and any(root.iterdir()):
         print(paint("31", "Folder tujuan tidak kosong dan bukan repo bot. Pilih folder lain."))
@@ -1889,7 +2157,7 @@ def finish_setup(d: Path) -> None:
         cfg["use_tmux"] = False
     cfg_save(cfg)
     write_run_script(d, cfg.get("python"))
-    print(f"  jalankan.sh disesuaikan ke: {d.resolve()}")
+    print(f"  skrip jalankan disesuaikan ke: {d.resolve()}")
     if confirm("\nNyalakan bot sekarang?", True):
         print("  " + bot_start(d))
     if is_termux() and confirm("Pasang auto-start setelah HP restart (butuh aplikasi Termux:Boot)?", False):
@@ -2069,37 +2337,8 @@ def apply_tidy(d: Path, assume_yes: bool = False) -> list[Check]:
 
 
 def self_update() -> list[Check]:
-    g = "Update OpsDeck"
-    me = Path(__file__).resolve()
-    if repo_root(me.parent):
-        checks, _ = check_update(me.parent, pull=True)
-        if not any(c.level == "fail" for c in checks):
-            return checks
-    try:
-        with urllib.request.urlopen(RAW_URL, timeout=20) as r:
-            new = r.read().decode("utf-8")
-    except Exception as e:
-        return [Check(g, "Unduh", "fail", f"{type(e).__name__}: {str(e)[:80]} (repo private? pasang lewat git clone)")]
-    m = re.search(r'^VERSION = "([^"]+)"', new, re.M)
-    try:
-        compile(new, "opsdeck.py", "exec")
-    except SyntaxError:
-        return [Check(g, "Verifikasi", "fail", "berkas unduhan rusak; tidak ada yang diubah")]
-    if not m:
-        return [Check(g, "Verifikasi", "fail", "bukan berkas OpsDeck; tidak ada yang diubah")]
-    remote, local = version_key(m.group(1)), version_key(VERSION)
-    if new == me.read_text(encoding="utf-8"):
-        return [Check(g, "Status", "ok", f"sudah terbaru (v{VERSION})")]
-    if remote < local:
-        return [Check(g, "Status", "info", f"versi lokal (v{VERSION}) lebih baru daripada di GitHub (v{m.group(1)}); tidak ditimpa. Sudah di-push?")]
-    if remote == local:
-        return [Check(g, "Status", "info", f"versi sama (v{VERSION}) tetapi isinya berbeda (perubahan lokal?); tidak ditimpa")]
-    shutil.copy2(me, me.with_name(me.name + ".bak"))
-    me.write_text(new, encoding="utf-8")
-    return [Check(g, "Status", "ok", f"diperbarui v{VERSION} → v{m.group(1)}; jalankan ulang opsdeck. Cadangan: {me.name}.bak")]
-
-
-
+    d = find_repo() or Path(__file__).resolve().parent
+    return check_update(d, pull=True)[0]
 
 
 # ----------------------------------------------------------------- main
@@ -2134,7 +2373,7 @@ def main(argv=None) -> int:
     w = sub.add_parser("watch", help="dasbor langsung", parents=[common])
     w.add_argument("--interval", type=float, default=5.0)
     w.add_argument("--net", action="store_true", help="sertakan cek jaringan (lebih lambat)")
-    for i in range(1, 18):
+    for i in range(1, 22):
         sub.add_parser(str(i), help=argparse.SUPPRESS, parents=[common])   # jalan pintas nomor menu
     st = sub.add_parser("setup", help="pemasang: lokasi, paket, clone, .env berpemandu, nyalakan bot", parents=[common])
     st.add_argument("--repo", help="URL repo GitHub (bawaan: repo Pacar-AI)")
@@ -2145,7 +2384,7 @@ def main(argv=None) -> int:
     sn.add_argument("version")
     sn.add_argument("--note", default="")
     sn.add_argument("--force", action="store_true")
-    for nm, hp in (("self-update", "perbarui opsdeck.py (tools)"), ("start", "nyalakan bot (tmux)"), ("stop", "hentikan bot"), ("restart", "restart bot"), ("boot", "pasang skrip auto-start Termux:Boot")):
+    for nm, hp in (("self-update", "perbarui opsdeck.py (tools)"), ("start", "nyalakan bot (tmux)"), ("stop", "hentikan bot"), ("restart", "restart bot"), ("boot", "pasang skrip auto-start Termux:Boot"), ("restore", "kembalikan berkas terhapus"), ("publish", "commit, push, tag, release")):
         sub.add_parser(nm, help=hp, parents=[common])
     args = ap.parse_args(argv)
     for k, v in (("dir", None), ("json", False), ("color", False), ("no_color", False)):   # opsi umum boleh di depan atau di belakang perintah
@@ -2166,6 +2405,15 @@ def main(argv=None) -> int:
         except (Keluar, KeyboardInterrupt):
             print("\nSampai jumpa.")
             return 0
+    if cmd in ("restore", "publish"):
+        top = find_repo(args.dir)
+        if not top:
+            return emit(args, [Check("Repo", "Folder", "fail", "repo tidak ditemukan (pakai --dir)")], cmd)
+        try:
+            return emit(args, restore_deleted(top) if cmd == "restore" else publish(top), cmd)
+        except (Keluar, KeyboardInterrupt):
+            print("\nDibatalkan.")
+            return 0
     if cmd in ("status", "net", "bot"):
         return emit(args, collect(args, [cmd]), cmd)
     if cmd == "all":
@@ -2175,7 +2423,7 @@ def main(argv=None) -> int:
     if cmd == "backup":
         return emit(args, do_backup(find_bot_dir(args.dir), args.keep), "cadangan")
     if cmd == "update":
-        d = find_bot_dir(args.dir)
+        d = find_bot_dir(args.dir) or find_repo(args.dir)
         if not d:
             return emit(args, [Check("Update", "Folder", "fail", "bot.py tidak ditemukan (pakai --dir)")], "update")
         return emit(args, check_update(d, pull=args.pull)[0], "update")

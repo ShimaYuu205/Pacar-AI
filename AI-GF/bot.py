@@ -196,12 +196,12 @@ async def _gemini(system, messages, max_tokens, model, temp):
     parts = (cands[0].get("content", {}).get("parts", []) if cands else [])
     return "".join(p.get("text", "") for p in parts) or "Hmm, aku bingung mau jawab apa. Coba bilang lagi ya."
 
-async def _openai(system, messages, max_tokens, model, temp):
+async def _openai(system, messages, max_tokens, model, temp, key=None, base=None):
     headers = {"content-type": "application/json"}
-    if API_KEY: headers["authorization"] = f"Bearer {API_KEY}"
+    if (key or API_KEY): headers["authorization"] = f"Bearer {(key or API_KEY)}"
     body = {"model": model, "max_tokens": max_tokens, "messages": [{"role": "system", "content": system}] + messages}
     if temp is not None: body["temperature"] = temp
-    r = await http.post(f"{BASE_URL}/chat/completions", headers=headers, json=body)
+    r = await http.post(f"{base or BASE_URL}/chat/completions", headers=headers, json=body)
     _check(r)
     return r.json()["choices"][0]["message"]["content"] or ""
 
@@ -211,9 +211,49 @@ RETRY_CODES = {429, 500, 502, 503, 504}
 cooldown = {}   # model -> waktu (epoch) sampai kapan diistirahatkan
 
 def llm_ready():
+    if globals().get("BACKUP_API_KEY"): return True
     return any(cooldown.get(m, 0) <= time.time() for m in [MODEL] + FALLBACKS)
 
+BACKUP_BASE_URL = os.getenv("BACKUP_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+_stt_key = os.getenv("STT_API_KEY", "")
+BACKUP_API_KEY = os.getenv("BACKUP_API_KEY") or (_stt_key if _stt_key.startswith("gsk_") else "")
+BACKUP_MODELS = [m.strip() for m in os.getenv("BACKUP_MODELS", "").split(",") if m.strip()]
+if PROVIDER == "openai" and BASE_URL == BACKUP_BASE_URL: BACKUP_API_KEY = ""   # penyedianya sama, tidak ada gunanya
+
+async def backup_models():
+    """Daftar model cadangan. Kalau BACKUP_MODELS kosong, ambil otomatis dari penyedianya."""
+    if not BACKUP_MODELS:
+        r = await http.get(f"{BACKUP_BASE_URL}/models", headers={"authorization": "Bearer " + BACKUP_API_KEY}, timeout=20)
+        _check(r)
+        ids = [m["id"] for m in r.json().get("data", [])]
+        ids = [i for i in ids if any(x in i.lower() for x in ("llama", "qwen", "gpt-oss", "kimi", "mistral", "gemma"))
+               and not any(x in i.lower() for x in ("guard", "whisper", "tts", "safeguard"))]
+        ids.sort(key=lambda i: ("70b" not in i and "120b" not in i, i))
+        BACKUP_MODELS.extend(ids[:3])
+    return BACKUP_MODELS
+
 async def llm(system, messages, max_tokens=500, temp="default"):
+    """Penyedia utama dulu; kalau semua modelnya kena limit/gagal, pindah ke cadangan."""
+    try:
+        return await llm_utama(system, messages, max_tokens, temp)
+    except (ApiError, httpx.TransportError) as utama:
+        if not BACKUP_API_KEY: raise
+        t = TEMP if temp == "default" else temp
+        try:
+            for model in await backup_models():
+                if cooldown.get("cadangan:" + model, 0) > time.time(): continue
+                try:
+                    out = await _openai(system, messages, max_tokens, model, t, key=BACKUP_API_KEY, base=BACKUP_BASE_URL)
+                    logging.warning("Pakai model cadangan %s", model)
+                    return out.strip()
+                except (ApiError, httpx.TransportError) as e:
+                    cooldown["cadangan:" + model] = time.time() + MODEL_COOLDOWN
+                    logging.warning("Cadangan %s gagal: %s", model, e)
+        except (ApiError, httpx.TransportError) as e:
+            logging.warning("Daftar model cadangan gagal: %s", e)
+        raise utama
+
+async def llm_utama(system, messages, max_tokens=500, temp="default"):
     t = TEMP if temp == "default" else temp
     models = [MODEL] + [m for m in FALLBACKS if m != MODEL]
     ready = [m for m in models if cooldown.get(m, 0) <= time.time()]
@@ -903,25 +943,48 @@ async def transcribe(audio, mime="audio/ogg"):
 def _voice_name(default):
     return default if re.match(r"^[a-z]{2}-[A-Z]{2}", TTS_VOICE) else TTS_VOICE   # nama suara Edge tidak cocok untuk penyedia lain
 
+TTS_FALLBACK_MODELS = [m.strip() for m in os.getenv("TTS_FALLBACK_MODELS", "gemini-3.8-flash-lite-tts").split(",") if m.strip()]
+TTS_EDGE_VOICE = os.getenv("TTS_EDGE_VOICE") or (TTS_VOICE if re.match(r"^[a-z]{2}-[A-Z]{2}", TTS_VOICE) else "id-ID-GadisNeural")
+TTS_STYLE = os.getenv("TTS_STYLE", "Perempuan muda Indonesia ngobrol santai dengan pacarnya lewat voice note: "
+                      "hangat, ekspresif, intonasi naik turun, ada jeda alami, bukan seperti membaca naskah")
+MOODS = (
+    (r"haha|hehe|wkwk|lucu|ngakak", "sambil tersenyum dan agak tertawa"),
+    (r"kangen|sayang|peluk|cinta|met tidur|selamat tidur", "lembut, manja, dan pelan"),
+    (r"ih+\b|nyebelin|sebel|ngambek|jahat|huh+\b|kok gitu", "agak cemberut dan merajuk, tetap manis"),
+    (r"sedih|maaf|capek|sakit|kecewa|yah+\b", "pelan, penuh perhatian, nada sedikit turun"),
+    (r"yey+|asik+|seru|wah+|serius\?|beneran", "ceria dan antusias"),
+)
+
+def tts_style(text):
+    for pola, gaya in MOODS:
+        if re.search(r"\b(?:" + pola + r")", text, re.I): return f"{TTS_STYLE}; kali ini {gaya}"
+    return TTS_STYLE
+
 async def tts_edge(text):
     import edge_tts
     buf = bytearray()
-    async for ch in edge_tts.Communicate(text, TTS_VOICE, rate=TTS_RATE).stream():
+    async for ch in edge_tts.Communicate(text, TTS_EDGE_VOICE, rate=TTS_RATE).stream():
         if ch["type"] == "audio": buf += ch["data"]
     return bytes(buf) or None            # mp3
 
-async def tts_gemini(text):
-    model = TTS_MODEL or "gemini-2.5-flash-preview-tts"
+async def tts_gemini(text, model=None):
+    model = model or TTS_MODEL or "gemini-3.8-flash-tts"
+    part = {"text": text}
+    if "3.8" in model:   # arahan gaya dikirim terpisah, supaya tidak ikut dibaca
+        part = {"text": re.sub(r"\b(?:ha){2,}h?\b|\b(?:wk){2,}\w*", "<laugh>", text, flags=re.I),
+                "speech_metadata": {"style": tts_style(text)}}
     r = await http.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": TTS_API_KEY, "content-type": "application/json"},
-        json={"contents": [{"parts": [{"text": text}]}], "generationConfig": {"responseModalities": ["AUDIO"],
-              "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": _voice_name("Kore")}}}}}, timeout=120)
+        json={"contents": [{"parts": [part]}], "generationConfig": {"responseModalities": ["AUDIO"],
+              "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": _voice_name("Leda")}}}}}, timeout=45)
     _check(r)
     for c in r.json().get("candidates", []):
         for p in c.get("content", {}).get("parts", []):
             d = p.get("inlineData") or p.get("inline_data")
-            if d:   # Gemini mengirim PCM mentah 24 kHz; diubah ke mp3 supaya bisa jadi voice note
-                return await ffmpeg(base64.b64decode(d["data"]), "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0", "-f", "mp3", "pipe:1")
+            if d:   # bisa WAV (model 3.8) atau PCM mentah 24 kHz (model lama); keduanya diubah ke mp3
+                raw = base64.b64decode(d["data"])
+                asal = () if raw[:4] == b"RIFF" else ("-f", "s16le", "-ar", "24000", "-ac", "1")
+                return await ffmpeg(raw, *asal, "-i", "pipe:0", "-f", "mp3", "pipe:1")
 
 async def tts_openai(text):
     r = await http.post(f"{TTS_BASE_URL}/audio/speech", headers={"authorization": "Bearer " + TTS_API_KEY},
@@ -930,13 +993,28 @@ async def tts_openai(text):
     return r.content or None
 
 async def synth(text):
-    fn = {"edge": tts_edge, "gemini": tts_gemini, "openai": tts_openai}.get(TTS_PROVIDER)
-    if not fn: return None
-    try:
-        return await asyncio.wait_for(fn(text), timeout=60)
-    except Exception as e:
-        logging.warning("TTS gagal: %s %s", type(e).__name__, e)
-        return None
+    """Coba suara utama, lalu model cadangan, terakhir Edge (gratis) supaya voice note tidak putus."""
+    if TTS_PROVIDER == "none": return None
+    rantai = []
+    if TTS_PROVIDER == "gemini":
+        utama = TTS_MODEL or "gemini-3.8-flash-tts"
+        rantai = [(m, lambda m=m: tts_gemini(text, m)) for m in dict.fromkeys([utama] + TTS_FALLBACK_MODELS)]
+    elif TTS_PROVIDER == "openai":
+        rantai = [("openai", lambda: tts_openai(text))]
+    rantai.append(("edge", lambda: tts_edge(text)))
+    for nama, buat in rantai:
+        kunci = "tts:" + nama
+        if nama != "edge" and cooldown.get(kunci, 0) > time.time(): continue
+        try:
+            audio = await asyncio.wait_for(buat(), timeout=50)
+            if audio: return audio
+        except ApiError as e:
+            istirahat = min(e.retry_after or (3600 if e.daily else 60), 86400) if e.code == 429 else MODEL_COOLDOWN
+            cooldown[kunci] = time.time() + istirahat
+            logging.warning("TTS %s gagal (kode %s), diistirahatkan %d detik", nama, e.code, istirahat)
+        except Exception as e:
+            logging.warning("TTS %s gagal: %s %s", nama, type(e).__name__, e)
+    return None
 
 def speech_text(t):
     t = re.sub(r"\[[^\]]*\]", " ", t)                                  # sisa tag

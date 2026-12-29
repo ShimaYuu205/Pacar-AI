@@ -51,7 +51,7 @@ import urllib.request
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
-VERSION = "1.5"
+VERSION = "1.6"
 BOT_SUBDIR = "AI-GF"
 REPO_URL = os.environ.get("OPSDECK_REPO", "https://github.com/ShimaYuu205/Pacar-AI.git")
 RAW_URL = os.environ.get("OPSDECK_RAW", "https://raw.githubusercontent.com/ShimaYuu205/Pacar-AI/main/opsdeck.py")
@@ -955,6 +955,50 @@ def download_opsdeck(dest: Path) -> list[Check]:
     return [Check(g, "Status", "ok", f"opsdeck v{remote} diunduh ke {dest}; jalankan ulang")]
 
 
+LATEST_CACHE = Path.home() / ".opsdeck-latest.json"
+
+
+def latest_version(force: bool = False) -> str | None:
+    """Versi opsdeck di GitHub. Dicek paling sering tiap 6 jam agar menu tetap cepat (dan aman saat offline)."""
+    try:
+        c = json.loads(LATEST_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        c = {}
+    if not force and time.time() - c.get("at", 0) < 6 * 3600:
+        return c.get("version")
+    ver = c.get("version")
+    try:
+        req = urllib.request.Request(f"{RAW_URL}?t={int(time.time())}", headers={"user-agent": "opsdeck"})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            m = re.search(r'^VERSION = "([^"]+)"', r.read().decode("utf-8"), re.M)
+        ver = m.group(1) if m else ver
+    except (OSError, ValueError):
+        pass
+    try:
+        LATEST_CACHE.write_text(json.dumps({"at": time.time(), "version": ver}), encoding="utf-8")
+    except OSError:
+        pass
+    return ver
+
+
+def version_line(force: bool = False) -> str:
+    base = f"OpsDeck: v{VERSION}"
+    try:
+        disk = re.search(r'^VERSION = "([^"]+)"', Path(__file__).read_text(encoding="utf-8"), re.M).group(1)
+    except (OSError, AttributeError):
+        disk = VERSION
+    if version_key(disk) > version_key(VERSION):
+        return base + paint("33", f" | v{disk} sudah diunduh, keluar lalu buka lagi")
+    new = latest_version(force)
+    if not new:
+        return base + paint("2", " | versi terbaru belum bisa dicek (offline?)")
+    if version_key(new) > version_key(VERSION):
+        return base + paint("33", f" | terbaru: v{new} → pilih 9 untuk update")
+    if version_key(new) < version_key(VERSION):
+        return base + paint("2", f" | di GitHub masih v{new} (rilis lewat menu 21)")
+    return base + paint("32", " | sudah terbaru")
+
+
 def check_update(d: Path, pull: bool = False) -> tuple[list[Check], list[str]]:
     """Satu pintu update: bot + opsdeck sekaligus dari cabang main."""
     g = "Update"
@@ -1515,6 +1559,7 @@ def pkg_version(name: str) -> str:
 def info_page(d: Path | None) -> list[Check]:
     g = "Info"
     out = [Check(g, "OpsDeck", "info", f"v{VERSION} | {Path(__file__).resolve()}"),
+           Check(g, "Versi terbaru", "info", latest_version() or "belum bisa dicek"),
            Check(g, "Python", "info", f"{platform.python_version()} | {sys.executable}"),
            Check(g, "Paket", "info", f"python-telegram-bot {pkg_version('python-telegram-bot')}, httpx {pkg_version('httpx')}, edge-tts {pkg_version('edge-tts')}")]
     if d:
@@ -1549,7 +1594,7 @@ def menu_main(args) -> int:
     while True:
         try:
             clear(); title_bar("menu utama")
-            print("  " + state_line(d)); print("  " + repo_line(d) + "\n")
+            print("  " + state_line(d)); print("  " + repo_line(d)); print("  " + version_line() + "\n")
             for it in items:
                 print(paint("2", "  " + "─" * 30) if it is None else f"  {it[0]:>2}  {it[1]}")
             c = ask("\nPilih> ")
@@ -1573,6 +1618,7 @@ def menu_main(args) -> int:
                 print("Memeriksa GitHub...")
                 checks, changed = check_update(d)
                 show(checks, "Update")
+                print("  " + version_line(force=True))
                 if any(x.level == "warn" and x.name == "Status" for x in checks) and confirm("\nPerbarui sekarang?", True):
                     checks, changed = check_update(d, pull=True); show(checks, "Update")
                     if f"{BOT_SUBDIR}/requirements.txt" in changed and confirm("requirements.txt berubah. Pasang paket baru?", True):

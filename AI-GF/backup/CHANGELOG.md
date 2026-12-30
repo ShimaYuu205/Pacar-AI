@@ -2,6 +2,11 @@
 
 Setiap versi tersimpan di folder bernama sama dan bisa dicoba lewat 'opsdeck setup'.
 
+## v1.8 (2026-12-30)
+
+- - Ubah AI-GF/persona.example.txt
+- Fitur: Nyariin / kangen, Sapaan pagi-siang-malam, Pengingat, Voice note, Balas pesan terlewat, Balasan singkat, Sapa duluan
+
 ## v1.7 (2026-12-29)
 
 - - Ubah AI-GF/bot.py
